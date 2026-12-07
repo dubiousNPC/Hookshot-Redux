@@ -1703,6 +1703,8 @@ local function drawHookshot()
     ambient.playSoundFile(settings.sounds.toggle)
     ambient.playSoundFile(settings.sounds.set)
 
+    -- Max Range can be raised in game; SharedRay only ever lengthens its ray.
+    if I.SharedRay then I.SharedRay.requestDistance(settings.maxRange()) end
     setMode(HookshotState.DRAWN)
     debugPrint("State changed to DRAWN")
 end
