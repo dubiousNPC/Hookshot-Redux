@@ -223,6 +223,7 @@ package.loaded['openmw.animation'] = {
     end,
     hasGroup = function() return true end,
     isPlaying = function() return true end,
+    getCurrentTime = function(_, g) if S.pose == g then return 0 end end,
     getTextKeyTime = function() return 0 end,
     playBlended = function() end,
 }
