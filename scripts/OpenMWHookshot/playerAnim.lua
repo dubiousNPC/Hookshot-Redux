@@ -24,6 +24,10 @@ local FIRING_GROUPS = {
     default = "hookgo", -- wall, floor, ceiling, rappel, none
 }
 
+-- The hang loops repeat for as long as the state lasts. Everything else plays
+-- once and holds its last frame (loops = 0).
+local LOOPING = { hookhang = true, hookhangup = true, hookhangdwn = true }
+
 local SPEED = {
     hookaim     = 0.8,  -- 0.833s held aim loop
     hookshoot   = 1.0,  -- 0.500s
@@ -125,7 +129,7 @@ local function playPose(group, priority, blendMask)
         priority = priority,
         blendMask = blendMask,
         speed = SPEED[group] or 1,
-        loops = 0,
+        loops = LOOPING[group] and 1000000 or 0,
         forceLoop = true,
         autoDisable = false,
     })
