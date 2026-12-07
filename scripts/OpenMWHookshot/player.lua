@@ -1462,6 +1462,7 @@ local function onUpdate(deltaSeconds)
     -- Catches every way out of a hold, including the ones that do not pass
     -- through setMode (a rope phase ending, an override released).
     syncFlowYield()
+    Anim.tick()
 end
 
 local function onSave()

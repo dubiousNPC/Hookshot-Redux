@@ -34,7 +34,6 @@ There is no build system. This is a pure Lua mod loaded by OpenMW at runtime.
 `OpenMWHookshot.omwscripts` registers:
 - `PLAYER: scripts/OpenMWHookshot/player.lua` — core mod logic
 - `PLAYER: scripts/SharedRay/SharedRay_v2.lua` — shared camera ray (vendored)
-- `PLAYER: scripts/AnimRefresh/AnimRefresh_v6.lua` — model-rebuild notices (vendored)
 - `PLAYER: scripts/OpenMWHookshot/example_beam_consumer/player.lua` — rope interface
 - `NPC, CREATURE: scripts/OpenMWHookshot/actorAnim.lua` — dragged-in pose on a hooked actor. One line: a script
   path listed twice keeps only its last entry's flags, so separate `NPC:` and `CREATURE:` lines attached it to creatures only.

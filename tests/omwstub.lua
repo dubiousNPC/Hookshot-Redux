@@ -265,6 +265,7 @@ package.loaded['openmw.interfaces'] = {
         registerRenderer = function() end,
     },
     AnimationController = {
+        addPlayBlendedAnimationHandler = function() end,
         playBlendedAnimation = function(g, o)
             S.pose = g
             S.poseMask = o and o.blendMask

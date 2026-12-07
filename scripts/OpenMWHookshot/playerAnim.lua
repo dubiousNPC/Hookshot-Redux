@@ -1,7 +1,8 @@
 ---@omw-context player
 -- Full-body animation controller. The only file that names animation groups.
 -- player.lua calls Anim.onStateChange on every mode change and
--- Anim.updateHanging once per frame while hanging.
+-- Anim.updateHanging once per frame while hanging, and Anim.tick at the end of
+-- every update.
 
 local I = require('openmw.interfaces')
 local anim = require('openmw.animation')
@@ -80,10 +81,21 @@ local UPPERBODY_BLEND_MASK = anim.BLEND_MASK.LeftArm + anim.BLEND_MASK.Torso
                            + anim.BLEND_MASK.RightArm
 
 local currentGroup = nil
+-- issuing: our own play is under way, so the handler below must not answer it.
+-- wasPlaying: the pose had a state at the last Anim.tick.
+local issuing = false
+local wasPlaying = false
 -- Recorded alongside the name so the live pose can be replayed exactly as it was
 -- issued, without this file needing to know which hookshot state produced it.
 local currentPriority = nil
 local currentBlendMask = nil
+
+-- A held pose stays as a state after its last frame, so "has a state" is the
+-- test, not isPlaying. getCurrentTime is nil once a rebuild has cleared it.
+local function hasState(group)
+    local t = anim.getCurrentTime(self, group)
+    return t ~= nil and t >= 0
+end
 
 local function releaseGroup(group)
     if group then anim.cancel(self, group) end
@@ -92,11 +104,9 @@ end
 -- Order: bookkeeping, play, then release the outgoing pose.
 local function playPose(group, priority, blendMask)
     if not group then return end
-    -- The cached name is not enough on its own. A model rebuild clears every
-    -- animation state (Animation::clearAnimSources -> mStates.clear()) and tells
-    -- Lua nothing, so currentGroup can name a pose that is no longer playing.
-    -- animation.isPlaying reads mStates directly (animation.cpp:1209-1215), which
-    -- is what makes a pose re-asserted per frame -- the hang pose -- self-healing.
+    -- The cached name is not enough on its own: a model rebuild clears every
+    -- animation state (Animation::clearAnimSources -> mStates.clear()), so
+    -- currentGroup can name a pose that is no longer playing.
     --
     -- The mask is part of the identity: the same clip moves from upper body to
     -- full body when a shot turns into a pull, and that has to replay it.
@@ -108,6 +118,7 @@ local function playPose(group, priority, blendMask)
     currentPriority = priority
     currentBlendMask = blendMask
 
+    issuing = true
     I.AnimationController.playBlendedAnimation(group, {
         startKey = "start",
         stopKey = "stop",
@@ -118,6 +129,8 @@ local function playPose(group, priority, blendMask)
         forceLoop = true,
         autoDisable = false,
     })
+    issuing = false
+    wasPlaying = hasState(group)
 
     -- Only when it is a DIFFERENT pose. Re-asserting the same group after a
     -- rebuild makes outgoing == group, and releasing it here would cancel the
@@ -128,65 +141,49 @@ end
 -- ---------------------------------------------------------------------------
 -- MODEL REBUILDS
 -- ---------------------------------------------------------------------------
---
--- DRAWN, TETHERED, SWINGING and HANGING hold a pose for as long as the player
--- likes. A rebuild drops it, and the guard above only heals what something
--- re-asserts -- HANGING, via player.lua's per-frame updateHanging. The others are
--- set once from setMode, so nothing comes back for them unless told, which is
--- what AnimRefresh is for.
---
--- Read at call time, never cached at load: interface publication is decided by
--- load order (scriptscontainer.cpp:283), so AnimRefresh may publish after this
--- file has run. Absent entirely, HANGING still heals itself and DRAWN behaves as
--- it did before -- so this is an enhancement, not a dependency.
-local ANIMREFRESH_KEY = "OpenMWHookshot"
-local subscribed = false
+-- A rebuild (view switch, rest, travel, jail, race change) clears every
+-- animation state and replays the engine's own groups through the
+-- playBlended handlers. The handler puts the pose back inside that rebuild, so
+-- the first frame drawn on the new model already has it. It acts only when the
+-- pose was there at the last tick and is gone now.
+local rebuildRestores = 0
 
--- Returns false only when a pose was lost and could NOT be restored, which is
--- AnimRefresh's signal to deliver again on its retry schedule.
-function Anim.reissue()
-    local group = currentGroup
-    if not group then return true end                     -- nothing to protect
-    if anim.isPlaying(self, group) then return true end   -- nothing was lost
-    playPose(group, currentPriority, currentBlendMask)
-    return anim.isPlaying(self, group)
+local function onEnginePlay()
+    if issuing or not wasPlaying or not currentGroup then return end
+    if hasState(currentGroup) then return end
+    playPose(currentGroup, currentPriority, currentBlendMask)
+    rebuildRestores = rebuildRestores + 1
 end
 
-local function subscribeRefresh()
-    if subscribed then return end
-    local service = I.AnimRefresh
-    if not service then return end
-    subscribed = true
-    -- verify asks for one follow-up check after each boundary. Measured: a second
-    -- rebuild follows the first within 2s often enough to matter (p90 1.78s), and
-    -- an indefinitely held pose is exactly what that window costs.
-    service.subscribe(ANIMREFRESH_KEY, function()
-        if not Anim.reissue() then return false end
-    end, { verify = true })
+-- player.lua calls this at the end of every onUpdate.
+function Anim.tick()
+    wasPlaying = currentGroup ~= nil and hasState(currentGroup)
 end
 
-local function unsubscribeRefresh()
-    if not subscribed then return end
-    subscribed = false
-    local service = I.AnimRefresh
-    if service then service.unsubscribe(ANIMREFRESH_KEY) end
+function Anim.getRebuildRestores()
+    return rebuildRestores
+end
+
+local AC = I.AnimationController
+if AC and AC.addPlayBlendedAnimationHandler then
+    AC.addPlayBlendedAnimationHandler(onEnginePlay)
+else
+    print("[HOOKSHOT][anim] no playBlended handler API (OpenMW 0.50+): a view switch drops the held pose until the next state change")
 end
 
 -- ---------------------------------------------------------------------------
 
 local function playLoop(group)
     playPose(group, FULLBODY_PRIORITY, FULLBODY_BLEND_MASK)
-    subscribeRefresh()
 end
 
 local function playLoopAlt(group)
     playPose(group, UPPERBODY_PRIORITY, UPPERBODY_BLEND_MASK)
-    subscribeRefresh()
 end
 
 -- Cleared before the release so a stale name can never block later poses.
 local function stopAnim()
-    unsubscribeRefresh()
+    wasPlaying = false
     if not currentGroup then return end
     local group = currentGroup
     currentGroup = nil
@@ -276,7 +273,7 @@ end
 
 -- Releases every group this file can play; currentGroup does not survive reloadlua.
 function Anim.forceReset()
-    unsubscribeRefresh()
+    wasPlaying = false
     currentGroup = nil
     currentPriority = nil
     currentBlendMask = nil
