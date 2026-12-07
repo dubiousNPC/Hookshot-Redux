@@ -84,6 +84,7 @@ local ACTOR_FALL_DURATION = 1.5
 local LANDING_DURATION = 0.4        -- How long the landing state lasts (physics settle time)
 local RAPPEL_LEVITATION_MAGNITUDE = 1    -- any Levitate stops gravity; the suite keeps it at 1 for mods that read it
 local PULL_OFFSET = 50              -- Hardcoded offset for pull target position
+local ITEM_MENU_REACH = 250         -- An item pull that stops farther than this drops instead
 
 -- Handoff: engine movement covers the last stretch after the drag releases.
 local HANDOFF_DURATION = 0.8        -- Max length of the handoff window (seconds)
@@ -757,8 +758,17 @@ local function handleSequenceCompletion(event)
     local ragdoll = event.ragdoll
 
     if event.type == "ITEM_PULL_COMPLETE" then
-        debugPrint("Item pull complete - opening item menu")
         ambient.stopSoundFile(settings.sounds.fire)
+        -- Stopped short (stuck on something): no menu at a distance, let it fall.
+        local item = ragdoll.target
+        if item and item:isValid() and (item.position - self.position):length() > ITEM_MENU_REACH then
+            debugPrint("Item pull stopped short - dropping it")
+            if not Physics.addSequence(ragdoll, Physics.createDropSequence()) then
+                setMode(HookshotState.IDLE)
+            end
+            return
+        end
+        debugPrint("Item pull complete - opening item menu")
 
         state.itemMenu.item = ragdoll.target
         state.itemMenu.ragdoll = ragdoll
