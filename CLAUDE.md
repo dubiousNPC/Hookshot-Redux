@@ -20,6 +20,8 @@ There is no build system. This is a pure Lua mod loaded by OpenMW at runtime.
   - `tests/pose_mask_test.lua <omwstub.lua> <player.lua>` — which poses are full body (only while the hookshot moves the player)
   - `tests/hang_test.lua <omwstub.lua>` — hang position under the anchor, ledge clearance past the edge
   - `tests/seat_gate_test.lua <omwstub.lua> <player.lua>` — no draw or fire while Take a Seat (`I.TakeASeat.isBusy()`) holds the player
+  - `tests/menu_gate_test.lua <omwstub.lua> <player.lua>` — no draw, sheathe, fire, reel-in or rappel keys while a game menu is open (not the item menu)
+  - `tests/keydefaults_test.lua <omwstub.lua> <hookshot_settings.lua>` — Z/X bound once on a first run under namespaced binding ids, old ids migrated, a cleared key stays cleared
   - `tests/rebuild_test.lua <playerAnim.lua>` — the held pose across a model rebuild (playBlended handler), held vs playing clips, no replay storm
   - `tests/rope_consumer_test.lua <mod root> [noverlet | real <BeamFX root>]` — the rope renderer: taut vs slack, point counts, verlet chain, teardown
   - Run them under **LuaJIT**, which is what OpenMW runs (Lua 5.1 semantics), not only under

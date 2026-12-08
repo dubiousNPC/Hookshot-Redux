@@ -193,6 +193,39 @@ input.registerAction {
 
 
 -- ==============================================
+-- DEFAULT KEYS
+-- ==============================================
+-- An inputBinding setting's default is a binding id in OMWInputBindings, not a
+-- key: nothing is bound until a key is recorded in the settings menu. The ids
+-- were 'z', 'x', 'j', 'k', 'l', shared by any mod with the same default. They
+-- are now namespaced; a key recorded under an old id is carried over, and Z / X
+-- are bound once, on the first run, if the player has no binding yet (clearing
+-- one afterwards sticks).
+do
+    local bindings = storage.playerSection('OMWInputBindings')
+    local own = storage.playerSection('Hookshot_KeyDefaults')
+    local KEYS = {
+        { id = 'Hookshot_Draw', old = 'z', type = 'trigger', key = 'HookshotActivate', default = input.KEY.Z },
+        { id = 'Hookshot_Sheath', old = 'x', type = 'trigger', key = 'HookshotSheath', default = input.KEY.X },
+        { id = 'Hookshot_RappelUp', old = 'j', type = 'action', key = 'HookshotRappelUp' },
+        { id = 'Hookshot_RappelDown', old = 'k', type = 'action', key = 'HookshotRappelDown' },
+        { id = 'Hookshot_RappelRelease', old = 'l', type = 'action', key = 'HookshotRappelRelease' },
+    }
+    for _, k in ipairs(KEYS) do
+        if bindings:get(k.id) == nil then
+            local old = bindings:get(k.old)
+            if old and old.key == k.key then
+                bindings:set(k.id, old)
+                bindings:set(k.old, nil)
+            elseif k.default and not own:get(k.id) then
+                bindings:set(k.id, { device = 'keyboard', button = k.default, type = k.type, key = k.key })
+            end
+        end
+        own:set(k.id, true)
+    end
+end
+
+-- ==============================================
 -- BASIC SETTINGS
 -- ==============================================
 interfaces.Settings.registerGroup {
@@ -206,11 +239,11 @@ interfaces.Settings.registerGroup {
     settings = {
         { key = "HOOKSHOT_BINDING", renderer = "inputBinding", name = "Draw/Sheathe Key",
           argument = { key = 'HookshotActivate', type = 'trigger' },
-          default = 'z',
+          default = 'Hookshot_Draw',
           description = 'Key to draw and sheathe the hookshot. Fire is bound to the base game Attack key while drawn.'},
         { key = "SHEATH_BINDING", renderer = "inputBinding", name = "Sheath Key (secondary)",
           argument = { key = 'HookshotSheath', type = 'trigger' },
-          default = 'x',
+          default = 'Hookshot_Sheath',
           description = 'Optional second key to force-sheathe the hookshot, in addition to the Draw/Sheathe key above.'},
         { key = "MAX_HOOKSHOT_RANGE", renderer = "number", name = "Max Range", default = 2000,
           argument = { min = 500, max = 5000, integer = true },
@@ -273,7 +306,7 @@ interfaces.Settings.registerGroup {
             renderer = "inputBinding",
             name = "Ascend Key",
             argument = { key = 'HookshotRappelUp', type = 'action' },
-            default = 'j',
+            default = 'Hookshot_RappelUp',
             description = 'Additional key to climb up the rope (W always works)'
         },
         {
@@ -281,7 +314,7 @@ interfaces.Settings.registerGroup {
             renderer = "inputBinding",
             name = "Descend Key",
             argument = { key = 'HookshotRappelDown', type = 'action' },
-            default = 'k',
+            default = 'Hookshot_RappelDown',
             description = 'Additional key to descend the rope (S always works)'
         },
         {
@@ -289,7 +322,7 @@ interfaces.Settings.registerGroup {
             renderer = "inputBinding",
             name = "Release Key",
             argument = { key = 'HookshotRappelRelease', type = 'action' },
-            default = 'l',
+            default = 'Hookshot_RappelRelease',
             description = 'Additional key to release and drop (Space always works)'
         },
     }
