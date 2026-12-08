@@ -591,8 +591,14 @@ end
 -- RETICLE TARGETING LOGIC
 -- ==============================================
 -- Reticle visibility and lock-on animation; no raycasting.
+-- A game menu (Esc menu, inventory, journal, dialogue...) is open. Hookshot's
+-- own item menu is the exception: it runs in Interface mode on purpose.
+local function gameMenuOpen()
+    return I.UI.getMode() ~= nil and state.mode ~= HookshotState.ITEM_MENU
+end
+
 local function updateReticleVisibility(deltaSeconds)
-    if state.mode ~= HookshotState.DRAWN then
+    if state.mode ~= HookshotState.DRAWN or gameMenuOpen() then
         Reticle:hide()
         return
     end
@@ -1014,12 +1020,13 @@ local jumpPressedForRappel = false
 local function updateHangingState(deltaSeconds)
     if state.mode ~= HookshotState.HANGING then return end
 
-    -- W/S range actions, or the custom boolean actions.
-    local moveUpBuiltin = input.getRangeActionValue('MoveForward') > 0
-    local moveDownBuiltin = input.getRangeActionValue('MoveBackward') > 0
-    local moveUpCustom = input.getBooleanActionValue('HookshotRappelUp')
-    local moveDownCustom = input.getBooleanActionValue('HookshotRappelDown')
-    local releaseCustom = input.getBooleanActionValue('HookshotRappelRelease')
+    -- W/S range actions, or the custom boolean actions; none while a menu is open.
+    local keys = not gameMenuOpen()
+    local moveUpBuiltin = keys and input.getRangeActionValue('MoveForward') > 0
+    local moveDownBuiltin = keys and input.getRangeActionValue('MoveBackward') > 0
+    local moveUpCustom = keys and input.getBooleanActionValue('HookshotRappelUp')
+    local moveDownCustom = keys and input.getBooleanActionValue('HookshotRappelDown')
+    local releaseCustom = keys and input.getBooleanActionValue('HookshotRappelRelease')
 
     local moveUp = moveUpBuiltin or moveUpCustom
     local moveDown = moveDownBuiltin or moveDownCustom
@@ -1872,18 +1879,20 @@ end
 -- ==============================================
 
 input.registerTriggerHandler('HookshotActivate', async:callback(function()
+    if gameMenuOpen() then return end
     debugPrint("HookshotActivate trigger FIRED!")
     tryActivateHookshot()
 end))
 
 input.registerTriggerHandler('HookshotSheath', async:callback(function()
+    if gameMenuOpen() then return end
     debugPrint("HookshotSheath trigger FIRED!")
     trySheathHookshot()
 end))
 
 -- Fire on the Attack/Use action; called on change, so once per press.
 input.registerActionHandler('Use', async:callback(function(value)
-    if not value then return end
+    if not value or gameMenuOpen() then return end
 
     if state.mode == HookshotState.DRAWN then
         debugPrint("Use (Attack) pressed while DRAWN - firing hookshot")
@@ -1900,7 +1909,7 @@ end))
 
 -- Jump trigger handler for hang release (Space to drop - built-in fallback)
 input.registerTriggerHandler('Jump', async:callback(function()
-    if state.mode == HookshotState.HANGING then
+    if state.mode == HookshotState.HANGING and not gameMenuOpen() then
         debugPrint("Jump trigger detected while hanging - setting release flag")
         jumpPressedForRappel = true
     end

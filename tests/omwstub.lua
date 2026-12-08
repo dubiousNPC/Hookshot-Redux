@@ -172,6 +172,7 @@ package.loaded['openmw.types'] = {
 -- ---------------------------------------------------------------- input
 package.loaded['openmw.input'] = {
     ACTION_TYPE = { Boolean = 1, Range = 2 },
+    KEY = { Z = 29, X = 27 },
     registerTrigger = function() end,
     registerAction = function() end,
     registerTriggerHandler = function(k, fn) S.triggers[k] = fn end,
@@ -275,7 +276,7 @@ package.loaded['openmw.interfaces'] = {
     },
     Controls = { overrideMovementControls = function() end },
     Crimes = { commitCrime = function() return {} end },
-    UI = { setMode = function() end },
+    UI = { setMode = function() end, getMode = function() return S.uiMode end },
     MWUI = { templates = {} },
     SharedRay = {
         requestDistance = function() end,
