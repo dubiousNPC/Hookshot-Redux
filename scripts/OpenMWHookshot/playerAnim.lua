@@ -68,6 +68,21 @@ local FULLBODY_PRIORITY = {
 local FULLBODY_BLEND_MASK = anim.BLEND_MASK.LeftArm + anim.BLEND_MASK.Torso
                            + anim.BLEND_MASK.RightArm + anim.BLEND_MASK.LowerBody
 
+-- The hang: full body while still, but the legs below Movement(5), at
+-- Jump(4), as Rope Arrow's "hybrid" climb profile has them. The rappel moves
+-- the player by native traversal, and the engine takes that speed from the
+-- movement animation's root (character.cpp: movement from animation, 0 when
+-- the root does not move): a pose above Movement on LowerBody pins the player
+-- in place (measured: 0 units with the hang pose at Weapon, 370 down and 230
+-- up without it). While the rappel moves, the engine's movement animation
+-- takes the legs and the root; still, the hang pose has them.
+local HANG_PRIORITY = {
+    [anim.BONE_GROUP.RightArm] = anim.PRIORITY.Torch,
+    [anim.BONE_GROUP.LeftArm] = anim.PRIORITY.Weapon,
+    [anim.BONE_GROUP.Torso] = anim.PRIORITY.Block,
+    [anim.BONE_GROUP.LowerBody] = anim.PRIORITY.Jump,
+}
+
 -- Upper body only: legs stay under locomotion.
 local UPPERBODY_PRIORITY = {
     [anim.BONE_GROUP.RightArm] = anim.PRIORITY.Torch,
@@ -181,6 +196,10 @@ local function playLoop(group)
     playPose(group, FULLBODY_PRIORITY, FULLBODY_BLEND_MASK)
 end
 
+local function playHang(group)
+    playPose(group, HANG_PRIORITY, FULLBODY_BLEND_MASK)
+end
+
 local function playLoopAlt(group)
     playPose(group, UPPERBODY_PRIORITY, UPPERBODY_BLEND_MASK)
 end
@@ -199,14 +218,14 @@ end
 -- hangingData: player.lua's state.hanging. pitchOverride < 0 ascending, > 0 descending.
 function Anim.updateHanging(hangingData)
     if not hangingData or not hangingData.isMoving then
-        playLoop(GROUPS.HANG_IDLE)
+        playHang(GROUPS.HANG_IDLE)
         return
     end
 
     if (hangingData.pitchOverride or 0) < 0 then
-        playLoop(GROUPS.HANG_UP)
+        playHang(GROUPS.HANG_UP)
     else
-        playLoop(GROUPS.HANG_DOWN)
+        playHang(GROUPS.HANG_DOWN)
     end
 end
 

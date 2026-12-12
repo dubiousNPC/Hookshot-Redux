@@ -3,10 +3,16 @@
 -- calls (newChain / pin / pointCount / points / update). This checks the
 -- consumer's logic (point counts, taut vs slack, flips, reseed, teardown,
 -- fallback); 'real' swaps the stand-in for BeamFX's own verlet.lua.
--- usage: luajit rope_consumer_test.lua <mod root> [noverlet | real <BeamFX root>]
+-- 'alpha14' gives the adapter no replacePathPoints (BeamFX API 1.12), as
+-- alpha.14 has none: point updates must go through upsertPath.
+-- usage: luajit rope_consumer_test.lua <mod root> [noverlet | real <BeamFX root> | alpha14 [real <BeamFX root>]]
 local ROOT = arg[1]
-local NO_VERLET = arg[2] == 'noverlet'
-local REAL = arg[2] == 'real' and arg[3]
+local ALPHA14 = arg[2] == 'alpha14'
+local A = ALPHA14 and 3 or 2
+local NO_VERLET = arg[A] == 'noverlet'
+local REAL = arg[A] == 'real' and arg[A + 1]
+-- the call a live path's point update is made with
+local UPDATE = ALPHA14 and 'upsertPath' or 'replacePathPoints'
 package.path = ROOT .. '/?.lua;' .. package.path
 
 local pass, fail = 0, 0
@@ -25,11 +31,18 @@ package.loaded['openmw.vfs'] = { fileExists = function(p) return not NO_VERLET a
 -- ---- recording adapter ---------------------------------------------------
 local calls = {}
 local visuals = {}
+local missingCalls = 0
 function visuals:invoke(method, ...)
+    if ALPHA14 and method == 'replacePathPoints' then
+        missingCalls = missingCalls + 1
+        return nil, 'unsupported_api'
+    end
     local a = { ... }
     calls[#calls + 1] = { method = method, args = a }
     return true
 end
+-- alpha.12 reports API 1.9, alpha.14 API 1.12
+function visuals:apiMinor() return ALPHA14 and 12 or 9 end
 function visuals:spaceKeyForCell(cell) return 'space:' .. cell.name end
 function visuals:update() end
 function visuals:reset() end
@@ -154,6 +167,7 @@ end
 
 local FROM, TO = { x = 0, y = 0, z = 100 }, { x = 600, y = 0, z = 100 }
 
+if ALPHA14 then print('BeamFX API 1.12 stand-in: no replacePathPoints') end
 print(NO_VERLET and 'consumer without the verlet module (BeamFX absent)' or (REAL and 'consumer with BeamFX\'s REAL verlet module' or 'consumer with a stand-in verlet module'))
 
 -- taut
@@ -162,11 +176,28 @@ local p, m = lastPoints()
 check('first taut update creates the path with upsertPath', m == 'upsertPath', m)
 check('the path has 12 points', p and #p == 12, p and #p)
 check('maxSegments is 11', last('upsertPath').args[2].maxSegments == 11, last('upsertPath').args[2].maxSegments)
+local sd = last('upsertPath').args[2].segmentDefaults
+if ALPHA14 then
+    check('API 1.12: the rope surface is sent (material rope)', sd.surface and sd.surface.material == 'rope', sd.surface)
+    check('...with Hookshot\'s own radius and colours', sd.radius == 0.50 and sd.style == 'filament', sd.radius)
+    -- BeamFX's filamentBodyUnsupported: otherwise the whole path is refused
+    check('...on a body BeamFX accepts: baseOpacity 1, intensity 0, no spatial fades',
+        sd.baseOpacity == 1 and sd.intensity == 0 and (sd.startFadeLength or 0) == 0 and (sd.endFadeLength or 0) == 0
+        and sd.startRadius == nil and sd.endRadius == nil,
+        ('baseOpacity %s intensity %s'):format(tostring(sd.baseOpacity), tostring(sd.intensity)))
+else
+    check('API 1.9: no surface key (BeamFX would refuse the path)', sd.surface == nil, sd.surface)
+    check('...and the plain rope look (baseOpacity 0.30, intensity 0.20)', sd.baseOpacity == 0.30 and sd.intensity == 0.20, sd.baseOpacity)
+end
 check('taut points are on the straight line', p and collinear(p), p and sagOf(p))
 check('taut endpoints are from and to', p and p[1].x == 0 and p[12].x == 600, p and p[12].x)
 onRope({ sender = player, from = FROM, to = { x = 610, y = 0, z = 100 }, slack = false })
 p, m = lastPoints()
-check('a second taut update replaces the points in place', m == 'replacePathPoints', m)
+check('a second taut update updates the points (' .. UPDATE .. ')', m == UPDATE, m)
+if ALPHA14 then
+    check('alpha.14: the missing replacePathPoints is tried once, then never again', missingCalls == 1, missingCalls)
+    check('alpha.14: the update keeps maxSegments 11', last('upsertPath').args[2].maxSegments == 11, last('upsertPath').args[2].maxSegments)
+end
 local before = #calls
 onUpdate(1 / 60)
 check('no chain stepping while taut', #calls == before, #calls - before)
@@ -175,9 +206,9 @@ check('no chain stepping while taut', #calls == before, #calls - before)
 onRope({ sender = player, from = FROM, to = TO, slack = true })
 p, m = lastPoints()
 check('slack update keeps 12 points', p and #p == 12, p and #p)
-local stepCalls0 = count('replacePathPoints')
+local stepCalls0 = count(UPDATE)
 for _ = 1, 180 do onUpdate(1 / 60) end
-local stepped = count('replacePathPoints') - stepCalls0
+local stepped = count(UPDATE) - stepCalls0
 p = lastPoints()
 local sag, arc = sagOf(p)
 if NO_VERLET then
@@ -227,5 +258,6 @@ check('after onLoad nothing is stepped', #calls == before, #calls - before)
 local ok = pcall(onRope, { sender = player, from = { x = 0 / 0, y = 0, z = 0 }, to = TO, slack = true })
 check('a NaN position is ignored without error', ok, ok)
 
+if ALPHA14 then check('alpha.14: replacePathPoints never retried', missingCalls == 1, missingCalls) end
 print(('%d passed, %d failed'):format(pass, fail))
 if fail > 0 then os.exit(1) end

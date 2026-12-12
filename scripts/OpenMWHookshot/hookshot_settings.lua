@@ -262,6 +262,8 @@ interfaces.Settings.registerGroup {
         { key = "MIN_RAPPEL_CLEARANCE", renderer = "number", name = "Min Rappel Clearance", default = 380,
           argument = { min = 200, max = 1000, integer = true },
           description = 'Minimum clearance below surface to allow rappelling (Fun Mode only)' },
+        { key = "RESTORE_STANCE", renderer = "checkbox", name = "Ready Weapon After", default = true,
+          description = 'Drawing the hookshot puts away a readied weapon or spell; ready it again once the hookshot is put away.' },
         { key = "DEBUG_MODE", renderer = "checkbox", name = "Debug Mode", default = false,
           description = 'Enable debug print statements'},
     }
@@ -502,6 +504,7 @@ function settings.rappelClimbSpeed()   return basic.RAPPEL_CLIMB_SPD end
 function settings.rappelFunMode()      return basic.RAPPEL_FUN_MODE end
 function settings.minRappelClearance() return basic.MIN_RAPPEL_CLEARANCE end
 function settings.debugMode()          return basic.DEBUG_MODE end
+function settings.restoreStance()      return basic.RESTORE_STANCE ~= false end
 
 function settings.delayedFiring()      return tether.DELAYED_FIRING == true end
 function settings.tetherGrace()        return tether.TETHER_GRACE or 120 end
