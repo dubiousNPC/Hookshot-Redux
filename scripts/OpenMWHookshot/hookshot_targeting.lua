@@ -473,6 +473,15 @@ local function checkFallbackCandidate(obj, cameraPos, cameraDir, maxRangeSq, bes
     best.distance = distance
 end
 
+local SIGHT_MASK = nearby.COLLISION_TYPE.World + nearby.COLLISION_TYPE.Door + nearby.COLLISION_TYPE.HeightMap
+
+local function inSight(cameraPos, obj)
+    local aimPoint = obj.position + util.vector3(0, 0, U.isActor(obj) and 60 or 8)
+    local ray = nearby.castRay(cameraPos, aimPoint, { collisionType = SIGHT_MASK, ignore = self })
+    return not ray.hit or ray.hitObject == obj
+        or (ray.hitPos - aimPoint):length() < 16
+end
+
 function Targeting.findGrabbableNearAim(cameraPos, cameraDir, maxRange)
     local best = {
         target = nil,
@@ -499,6 +508,12 @@ function Targeting.findGrabbableNearAim(cameraPos, cameraDir, maxRange)
                 checkFallbackCandidate(actor, cameraPos, cameraDir, maxRangeSq, best, U.isActor)
             end
         end
+    end
+
+    -- The cone ignores walls; one ray to the winner, so nothing is pulled through one.
+    if best.target and not inSight(cameraPos, best.target) then
+        debugPrint("Fallback candidate out of sight:", best.target.recordId)
+        return nil, maxRange
     end
 
     if best.target then

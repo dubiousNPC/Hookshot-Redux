@@ -20,7 +20,17 @@ There is no build system. This is a pure Lua mod loaded by OpenMW at runtime.
   - `tests/pose_mask_test.lua <omwstub.lua> <player.lua>` — which poses are full body (only while the hookshot moves the player)
   - `tests/hang_test.lua <omwstub.lua>` — hang position under the anchor, ledge clearance past the edge
   - `tests/seat_gate_test.lua <omwstub.lua> <player.lua>` — no draw or fire while Take a Seat (`I.TakeASeat.isBusy()`) holds the player
-  - `tests/rope_consumer_test.lua <mod root> [noverlet | real <BeamFX root>]` — the rope renderer: taut vs slack, point counts, verlet chain, teardown
+  - `tests/holder_gate_test.lua <omwstub.lua> <player.lua>` — no draw or fire while Rope Arrow (`holdsPlayer()`, or `status().mounted`) or another holder in FLOW's registry (`I.Flow.getHolders`) holds the player
+  - `tests/owned_effects_test.lua <omwstub.lua> <owned_effects.lua>` — effects booked by owner: acquire/release by difference, save/load books without touching the actor
+  - `tests/descent_test.lua <omwstub.lua> <player.lua>` — hang and swing Levitate owned and saved; SlowFall from a drop or a load mid-hold until a settled landing, FLOW yielded meanwhile, none on a swing release
+  - `tests/climb_core_test.lua <climb_core.lua>` — the climbing core's Climb on a simulated levitating actor: speed, ends, blocking, steering onto the line
+  - `tests/rappel_test.lua <omwstub.lua> <player.lua>` — the rappel by native traversal (no teleports), the Static orbit camera and its handback, a deliberate drop handing control back at once
+  - `tests/stance_test.lua <omwstub.lua> <player.lua>` — a readied weapon or spell put away on draw, held away against quick keys, readied again a settled frame after (after the camera handback on a hang)
+  - `tests/leave_rope_test.lua <omwstub.lua> <player.lua>` — Activate while hanging asks Rope Arrow (`RopeArrow_LeaveRope_v1`) for a rope at the dart, once per hang
+  - `tests/menu_gate_test.lua <omwstub.lua> <player.lua>` — no draw, sheathe, fire, reel-in or rappel keys while a game menu is open (not the item menu)
+  - `tests/keydefaults_test.lua <omwstub.lua> <hookshot_settings.lua>` — Z/X bound once on a first run under namespaced binding ids, old ids migrated, a cleared key stays cleared
+  - `tests/rebuild_test.lua <playerAnim.lua>` — the held pose across a model rebuild (playBlended handler), held vs playing clips, no replay storm
+  - `tests/rope_consumer_test.lua <mod root> [noverlet | real <BeamFX root> | alpha14 ...]` — the rope renderer: taut vs slack, point counts, verlet chain, teardown; `alpha14` takes `replacePathPoints` away (BeamFX API 1.12)
   - Run them under **LuaJIT**, which is what OpenMW runs (Lua 5.1 semantics), not only under
     `tests/runlua.py` (Lua 5.4): e.g. `math.atan(y, x)` ignores its second argument in LuaJIT.
     OpenMW's LuaJIT has Lua 5.2 compat (`table.move`, `table.unpack` exist; `math.type`, `bit`, `load` do not).
@@ -34,7 +44,6 @@ There is no build system. This is a pure Lua mod loaded by OpenMW at runtime.
 `OpenMWHookshot.omwscripts` registers:
 - `PLAYER: scripts/OpenMWHookshot/player.lua` — core mod logic
 - `PLAYER: scripts/SharedRay/SharedRay_v2.lua` — shared camera ray (vendored)
-- `PLAYER: scripts/AnimRefresh/AnimRefresh_v6.lua` — model-rebuild notices (vendored)
 - `PLAYER: scripts/OpenMWHookshot/example_beam_consumer/player.lua` — rope interface
 - `NPC, CREATURE: scripts/OpenMWHookshot/actorAnim.lua` — dragged-in pose on a hooked actor. One line: a script
   path listed twice keeps only its last entry's flags, so separate `NPC:` and `CREATURE:` lines attached it to creatures only.
@@ -51,6 +60,10 @@ There is no build system. This is a pure Lua mod loaded by OpenMW at runtime.
 **hookshot_targeting.lua** — Surface probes, rappel clearance, ledge edge detection, target classification, aim-cone fallback.
 
 **hookshot_settings.lua** — Settings registration, live accessors, equipment gates, input registration.
+
+**climb_core.lua** — the suite's rope-climbing core (identical copy in Rope Arrow): native traversal, the hang's rappel. **hang_camera.lua** — the Static orbit camera while hanging, and its handback.
+
+**owned_effects.lua** — magic effects the mod added, booked by owner and effect, saved and restored (a copy of the suite's shared design, not loaded from another mod).
 
 **hookshot_reticle.lua** — Crosshair UI. **hookshot_util.lua** — math, type checks, rope shoulder origin. **playerAnim.lua** — all animation calls.
 

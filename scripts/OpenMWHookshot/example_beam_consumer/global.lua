@@ -1,7 +1,7 @@
 ---@omw-context global
 
 -- Global rope renderer. One retained path per player under a short persistent
--- lease: replacePathPoints renews it, so a rope cannot outlive the mod.
+-- lease: every point update renews it, so a rope cannot outlive the mod.
 
 local world = require("openmw.world")
 local vfs = require("openmw.vfs")
@@ -32,7 +32,27 @@ local ROPE_APPEARANCE = {
     fogInfluence = 1,
 }
 
--- Fixed topology: replacePathPoints requires this exact count every call, so
+-- BeamFX's rope image (API 1.11, design 6.5 option 2): the same cord surface
+-- as Rope Arrow's, over Hookshot's own colours and radius. Sent only when the
+-- provider has it: BeamFX checks every spec's keys exactly, so an older one
+-- (alpha.12, API 1.9) would refuse the whole path for an unknown `surface`.
+-- A path carries pathOffset along its segments itself, so the pattern runs on
+-- unbroken from the shoulder to the hook.
+-- BeamFX puts a surface only on an opaque, non-emissive filament body
+-- (validation.lua, filamentBodyUnsupported: baseOpacity 1, intensity 0, solid,
+-- constant radius, no spatial fades) and refuses the path otherwise, so the
+-- surfaced rope is solid and unlit where the plain one is a faint, slightly
+-- glowing cord. Colours and radius are unchanged.
+local SURFACE_API_MINOR = 11
+local ROPE_SURFACE = { material = "rope", repeatLength = 16, strength = 1 }
+local ROPE_APPEARANCE_SURFACED = {}
+for k, v in pairs(ROPE_APPEARANCE) do ROPE_APPEARANCE_SURFACED[k] = v end
+ROPE_APPEARANCE_SURFACED.surface = ROPE_SURFACE
+ROPE_APPEARANCE_SURFACED.baseOpacity = 1
+ROPE_APPEARANCE_SURFACED.intensity = 0
+
+-- Fixed topology: replacePathPoints requires this exact count every call (and
+-- alpha.14's upsertPath keeps the same maxSegments), so
 -- the taut rope and the slack one must agree on it. 12 points is enough for a
 -- readable catenary and still one short path packet.
 local ROPE_POINTS = 12
@@ -144,6 +164,8 @@ local pathState = {}
 
 local removeUnsupported = false
 local pathUnsupported = false
+-- BeamFX API 1.12 (alpha.14) has no replacePathPoints; found out once.
+local replaceUnsupported = false
 
 local function clearDerivedCaches()
     spaceKeyByCell = setmetatable({}, { __mode = "k" })
@@ -155,6 +177,7 @@ local function reconstructPersistentVisuals(adapter, reason)
     clearDerivedCaches()
     pathState = {}
     ropeSim = {}
+    replaceUnsupported = false
     return true
 end
 
@@ -245,6 +268,12 @@ local function ropePoints(from, to)
     return points
 end
 
+local function segmentDefaults()
+    local minor = visuals:apiMinor()
+    if minor ~= nil and minor >= SURFACE_API_MINOR then return ROPE_APPEARANCE_SURFACED end
+    return ROPE_APPEARANCE
+end
+
 local function pathSpec(spaceKey, points)
     return {
         spaceKey = spaceKey,
@@ -253,8 +282,20 @@ local function pathSpec(spaceKey, points)
         priority = "normal",
         maxSegments = ROPE_POINTS - 1,
         points = points,
-        segmentDefaults = ROPE_APPEARANCE,
+        segmentDefaults = segmentDefaults(),
     }
+end
+
+-- New points for a live path. replacePathPoints where BeamFX has it; on API
+-- 1.12 (alpha.14), which dropped it, an upsertPath with the same maxSegments.
+local function setPathPoints(beamId, spaceKey, points)
+    if not replaceUnsupported then
+        local result, err = visuals:invoke("replacePathPoints", beamId, points)
+        if result then return true end
+        if err ~= "unsupported_api" then return false end
+        replaceUnsupported = true
+    end
+    return visuals:invoke("upsertPath", beamId, pathSpec(spaceKey, points)) ~= nil
 end
 
 -- Legacy single-segment transient spec.
@@ -352,7 +393,7 @@ local function onRopeUpdate(request)
     points = points or ropePoints(request.from, request.to)
 
     if live and live.points == ROPE_POINTS then
-        if visuals:invoke("replacePathPoints", beamId, points) then
+        if setPathPoints(beamId, spaceKey, points) then
             return
         end
         -- Provenance lost or count changed; rebuild below.
@@ -387,7 +428,7 @@ local function stepSlackChains(dt)
             sim.chain:update(dt)
             local points = sim.chain:points()
             if type(points) == "table" and #points == ROPE_POINTS then
-                if not visuals:invoke("replacePathPoints", beamId, points) then
+                if not setPathPoints(beamId, live.spaceKey, points) then
                     pathState[beamId] = nil
                     ropeSim[beamId] = nil
                 end

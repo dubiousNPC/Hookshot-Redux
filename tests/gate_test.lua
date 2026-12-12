@@ -39,6 +39,7 @@ package.loaded['openmw.interfaces'] = {
 }
 package.loaded['openmw.storage'] = { playerSection = section, globalSection = section }
 package.loaded['openmw.input'] = {
+    KEY = { Z = 29, X = 27 },
     registerTrigger = function() end,
     registerAction = function() end,
     ACTION_TYPE = { Boolean = 1 },

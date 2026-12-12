@@ -102,10 +102,11 @@ selfObj = setmetatable({
     __index = function(_, k)
         if k == 'position' then return S.pos end
         if k == 'rotation' then
-            return { getYaw = function() return S.yaw or 0 end }
+            return { getYaw = function() return S.yaw or 0 end, getPitch = function() return S.pitch or 0 end }
         end
         if k == 'object' then return selfObj end
         if k == 'cell' then return { name = "TestCell" } end
+        if k == 'scale' then return 1 end
         return nil
     end,
 })
@@ -131,7 +132,11 @@ package.loaded['openmw.nearby'] = {
 package.loaded['openmw.core'] = {
     getSimulationTime = function() return S.time end,
     getRealTime = function() return S.time end,
-    magic = { EFFECT_TYPE = { Levitate = "levitate" } },
+    magic = { EFFECT_TYPE = { Levitate = "levitate", SlowFall = "slowfall" } },
+    -- Morrowind's values
+    getGMST = function(name)
+        return ({ fMinFlySpeed = 5, fMaxFlySpeed = 275, fEncumberedMoveEffect = 0.3, fWereWolfRunMult = 1.3 })[name]
+    end,
     sendGlobalEvent = function(name, data)
         S.globalEvents[#S.globalEvents + 1] = { name = name, data = data }
         if name == 'ragdollTeleport' and data and data.newPos then
@@ -142,20 +147,27 @@ package.loaded['openmw.core'] = {
 
 -- ---------------------------------------------------------------- types
 package.loaded['openmw.types'] = {
+    Static = { objectIsInstance = function(o) return type(o) == 'table' and o.isStatic == true end },
     Actor = {
         STANCE = { Nothing = 0, Weapon = 1, Spell = 2 },
+        getStance = function() return S.stance or 0 end,
+        setStance = function(_, v) S.stance = v; S.stanceSets = (S.stanceSets or 0) + 1 end,
         isOnGround = function() return S.onGround end,
-        isSwimming = function() return false end,
+        isSwimming = function() return S.swimming == true end,
         getEquipment = function() return S.equipment or {} end,
         activeEffects = function()
             return {
                 modify = function(_, mag, eff)
                     S.effects[eff] = (S.effects[eff] or 0) + mag
                 end,
+                getEffect = function(_, eff) return { magnitude = S.effects[eff] or 0 } end,
             }
         end,
         inventory = function() return {} end,
-        stats = { dynamic = { health = function() return { current = 100 } end } },
+        stats = { dynamic = { health = function() return { current = 100 } end },
+                  attributes = { speed = function() return { modified = S.speedAttr or 50 } end } },
+        getEncumbrance = function() return S.encumbrance or 0 end,
+        getCapacity = function() return 250 end,
         getPathfindingAgentBounds = function()
             return { halfExtents = v3(30, 30, 64) }
         end,
@@ -172,12 +184,15 @@ package.loaded['openmw.types'] = {
 -- ---------------------------------------------------------------- input
 package.loaded['openmw.input'] = {
     ACTION_TYPE = { Boolean = 1, Range = 2 },
+    KEY = { Z = 29, X = 27 },
     registerTrigger = function() end,
     registerAction = function() end,
     registerTriggerHandler = function(k, fn) S.triggers[k] = fn end,
     registerActionHandler = function(k, fn) S.actions[k] = fn end,
-    getRangeActionValue = function() return 0 end,
+    getRangeActionValue = function(name) return (S.range and S.range[name]) or 0 end,
     getBooleanActionValue = function() return false end,
+    getMouseMoveX = function() return S.mouseX or 0 end,
+    getMouseMoveY = function() return S.mouseY or 0 end,
     isShiftPressed = function() return false end,
 }
 
@@ -196,8 +211,12 @@ package.loaded['openmw.camera'] = {
     getYaw = function() return S.yaw or 0 end,
     getExtraPitch = function() return 0 end,
     getExtraYaw = function() return 0 end,
-    MODE = { FirstPerson = 0, ThirdPerson = 1 },
-    getMode = function() return 1 end,
+    MODE = { FirstPerson = 0, ThirdPerson = 1, Static = 4 },
+    getMode = function() return S.cameraMode or 1 end,
+    setMode = function(m) S.cameraMode = m; S.cameraModes = (S.cameraModes or 0) + 1 end,
+    setStaticPosition = function(p) S.cameraPos = p end,
+    setYaw = function(y) S.cameraYaw = y end,
+    setPitch = function(p) S.cameraPitch = p end,
 }
 package.loaded['openmw.ui'] = {
     showMessage = function(m) S.messages[#S.messages + 1] = m end,
@@ -223,6 +242,7 @@ package.loaded['openmw.animation'] = {
     end,
     hasGroup = function() return true end,
     isPlaying = function() return true end,
+    getCurrentTime = function(_, g) if S.pose == g then return 0 end end,
     getTextKeyTime = function() return 0 end,
     playBlended = function() end,
 }
@@ -265,6 +285,7 @@ package.loaded['openmw.interfaces'] = {
         registerRenderer = function() end,
     },
     AnimationController = {
+        addPlayBlendedAnimationHandler = function() end,
         playBlendedAnimation = function(g, o)
             S.pose = g
             S.poseMask = o and o.blendMask
@@ -273,7 +294,7 @@ package.loaded['openmw.interfaces'] = {
     },
     Controls = { overrideMovementControls = function() end },
     Crimes = { commitCrime = function() return {} end },
-    UI = { setMode = function() end },
+    UI = { setMode = function() end, getMode = function() return S.uiMode end },
     MWUI = { templates = {} },
     SharedRay = {
         requestDistance = function() end,

@@ -26,6 +26,9 @@ local Reticle = require('scripts.OpenMWHookshot.hookshot_reticle')
 local Targeting = require('scripts.OpenMWHookshot.hookshot_targeting')
 local Physics = require('scripts.OpenMWHookshot.hookshot_physics')
 local Anim = require('scripts.OpenMWHookshot.playerAnim')
+local Owned = require('scripts.OpenMWHookshot.owned_effects')
+local ClimbCore = require('scripts.OpenMWHookshot.climb_core')
+local HangCamera = require('scripts.OpenMWHookshot.hang_camera')
 
 local isCarriableItem = U.isCarriableItem
 local isActor = U.isActor
@@ -82,8 +85,22 @@ local RELEASED_ACTOR_EVENT = "Dubious_HookShot_ActorReleased"
 local ACTOR_FALL_DURATION = 1.5
 
 local LANDING_DURATION = 0.4        -- How long the landing state lasts (physics settle time)
-local RAPPEL_LEVITATION_MAGNITUDE = 1    -- any Levitate stops gravity; the suite keeps it at 1 for mods that read it
+local RAPPEL_LEVITATION_MAGNITUDE = 1    -- the swing's, and the hang's floor: any Levitate stops gravity
+-- Safe descent (design 6.3): SlowFall from an unplanned release until the
+-- player lands. Any SlowFall > 0 resets the fall height every physics step, so
+-- there is no fall damage. Rope Arrow's values (constants.lua,
+-- SAFE_DESCENT_SLOW_FALL and SAFE_DESCENT_GROUNDED_TIME), so the two drops
+-- feel the same: at 10 the engine scales inertia by 0.95 per physics step and
+-- the fall tops out near 200 units/s.
+local SAFE_DESCENT_SLOW_FALL = 10
+local SAFE_DESCENT_GROUNDED_TIME = 0.25  -- s on the ground or swimming before it ends
+local SAFE_DESCENT_TIMEOUT = 60          -- s; a backstop, not a landing
+-- Owners in owned_effects: one per reason, so each add has one matching remove.
+local OWN_HANG, OWN_SWING, OWN_DESCENT = 'hang', 'swing', 'descent'
+local LEVITATE = core.magic.EFFECT_TYPE.Levitate
+local SLOW_FALL = core.magic.EFFECT_TYPE.SlowFall
 local PULL_OFFSET = 50              -- Hardcoded offset for pull target position
+local ITEM_MENU_REACH = 250         -- An item pull that stops farther than this drops instead
 
 -- Handoff: engine movement covers the last stretch after the drag releases.
 local HANDOFF_DURATION = 0.8        -- Max length of the handoff window (seconds)
@@ -97,6 +114,13 @@ local RAPPEL_HEAD_CLEARANCE = 24
 -- like a rope swinging to rest under its anchor.
 local HANG_SETTLE_SPEED = 400       -- units/s
 local HANG_SETTLE_DONE = 2          -- horizontal distance that ends the settle
+local HANG_SETTLE_TIMEOUT = 1.5     -- s: a settle against a wall ends where it stops
+local RAPPEL_GROUND_CLEARANCE = 50  -- the rappel stops this far above the ground
+-- The rappel is native traversal (climb_core.lua, design 6.4): the speed is
+-- the engine's flying speed, which grows with the Levitate magnitude
+-- (Npc::getMaxSpeed). The hang's Levitate is raised just enough for the
+-- Rappel Climb Speed setting, within these bounds.
+local RAPPEL_LEVITATION_MAX = 300
 local PLAYER_HEIGHT = U.PLAYER_HEIGHT
 
 local ROPE_PHASE_OUTBOUND = "OUTBOUND"
@@ -163,7 +187,6 @@ local state = {
         yaw = nil,
         anchorPosition = nil,
         currentRopeLength = 0,
-        levitationApplied = false,
         pitchOverride = 0,
         isMoving = false,
         settling = false,   -- moving under the anchor after a short-stopped pull
@@ -192,7 +215,12 @@ local state = {
         omega = 0,
         right = nil,
         pastBottom = 0,
-        levitationApplied = false,
+    },
+
+    -- Safe descent: armed while Owned holds OWN_DESCENT's SlowFall.
+    descent = {
+        elapsed = 0,
+        groundedFor = 0,
     },
 
     -- Runtime only; save/load cancels an in-flight hook.
@@ -208,6 +236,7 @@ local state = {
         delayed = false,
         hitNormal = nil,
         approachDir = nil,
+        surfaceObject = nil,   -- what the dart hit (nil: terrain)
         playerYaw = nil,
         cameraPos = nil,
         cameraPitch = nil,
@@ -322,6 +351,7 @@ local function clearRopeState()
     rope.delayed = false
     rope.hitNormal = nil
     rope.approachDir = nil
+    rope.surfaceObject = nil
     rope.playerYaw = nil
     rope.cameraPos = nil
     rope.cameraPitch = nil
@@ -415,6 +445,7 @@ local function beginHookTravel(spec)
     rope.delayed = spec.delayed or false
     rope.hitNormal = spec.hitNormal
     rope.approachDir = approachDir
+    rope.surfaceObject = spec.surfaceObject
     rope.playerYaw = spec.playerYaw
     rope.cameraPos = spec.cameraPos
     rope.cameraPitch = spec.cameraPitch
@@ -523,8 +554,52 @@ local function holdsPlayer()
     if state.mode == HookshotState.FIRING and state.rope.phase == ROPE_PHASE_SELF_PULL then
         return true
     end
+    -- Still falling from a release: FLOW stays down until the player lands,
+    -- or its airborne ladder turns the drop into a knockdown.
+    if Owned.owned(OWN_DESCENT, SLOW_FALL) > 0 then return true end
     return state.ownedOverrides.movementControlsOverridden == true
 end
+
+-- Safe descent (design 6.3), for the releases the player did not choose: a
+-- blocked hang, a pull that stops short, a load of a save made mid-hold.
+-- Letting go of a hang on purpose is an ordinary fall (Rope Arrow's D5).
+-- Armed only when airborne and not swimming; ended by updateDescent, or by a
+-- new hold that moves the player itself.
+local function armDescent()
+    if types.Actor.isSwimming(self) or types.Actor.isOnGround(self) then return end
+    Owned.acquire(OWN_DESCENT, SLOW_FALL, SAFE_DESCENT_SLOW_FALL)
+    state.descent.elapsed, state.descent.groundedFor = 0, 0
+end
+
+local function endDescent()
+    Owned.release(OWN_DESCENT, SLOW_FALL)
+    state.descent.elapsed, state.descent.groundedFor = 0, 0
+end
+
+-- Rope Arrow's landing test (advanceDrift with settle): on the ground or
+-- swimming for SAFE_DESCENT_GROUNDED_TIME without a break. A single grounded
+-- frame does not count: isOnGround can read true for a frame after a release
+-- or a load.
+local function updateDescent(deltaSeconds)
+    if Owned.owned(OWN_DESCENT, SLOW_FALL) == 0 then return end
+    local d = state.descent
+    d.elapsed = d.elapsed + deltaSeconds
+    if types.Actor.isOnGround(self) or types.Actor.isSwimming(self) then
+        d.groundedFor = d.groundedFor + deltaSeconds
+    else
+        d.groundedFor = 0
+    end
+    if d.groundedFor >= SAFE_DESCENT_GROUNDED_TIME or d.elapsed >= SAFE_DESCENT_TIMEOUT then
+        endDescent()
+    end
+end
+
+-- A new hold that moves the player ends the descent; FIRING does not (a
+-- self-pull that aborts arms it again, one that lands ends it on the ground).
+local ENDS_DESCENT = {
+    [HookshotState.HANDOFF] = true, [HookshotState.SWINGING] = true,
+    [HookshotState.LAUNCH] = true,  [HookshotState.HANGING] = true,
+}
 
 -- `taking` forces a yield ahead of a hold that holdsPlayer cannot see yet:
 -- the override write below. Idempotent, so it is called freely.
@@ -545,6 +620,136 @@ local function setMovementControlsOverridden(overridden)
     state.ownedOverrides.movementControlsOverridden = overridden
 end
 
+-- ==============================================
+-- STANCE (Rope Arrow's stance restore, design 6.6)
+-- ==============================================
+-- Drawing the hookshot lowers a readied weapon or spell; while the hookshot
+-- is out a quick key would ready one again past the control switches (in
+-- C++, actionmanager.cpp), so it is put away again each frame. Once the
+-- hookshot is away, the stance is readied again after the camera has handed
+-- back and one whole frame has passed: a view switch rebuilds the model and
+-- skips the draw animation's "equip attach" key, which would leave the weapon
+-- drawn but invisible (Rope Arrow's readyPendingStance).
+local stance = { toRestore = nil, pending = nil, settled = false }
+
+-- Leave a rope (below): Activate pressed while hanging; one request per hang.
+local leaveRopePressed = false
+local leaveRopeAsked = false
+
+local function lowerStance()
+    local A = types.Actor
+    local current = A.getStance(self)
+    if current ~= A.STANCE.Nothing then
+        stance.toRestore = current == A.STANCE.Weapon and "Weapon" or current == A.STANCE.Spell and "Spell" or nil
+        A.setStance(self, A.STANCE.Nothing)
+    end
+    stance.pending = nil
+end
+
+local function holdStance()
+    local A = types.Actor
+    if A.getStance(self) ~= A.STANCE.Nothing then
+        A.setStance(self, A.STANCE.Nothing)
+    end
+end
+
+local function releaseStance()
+    stance.pending = settings.restoreStance() and stance.toRestore or nil
+    stance.toRestore = nil
+    stance.settled = false
+end
+
+local function readyPendingStance()
+    if stance.pending == nil then return end
+    local settling = state.mode ~= HookshotState.IDLE or HangCamera.isActive()
+    if settling or not stance.settled then
+        stance.settled = not settling
+        return
+    end
+    local A = types.Actor
+    if A.stats.dynamic.health(self).current > 0 then
+        A.setStance(self, A.STANCE[stance.pending])
+    end
+    stance.pending = nil
+end
+
+-- ==============================================
+-- RAPPEL (native traversal, design 6.4)
+-- ==============================================
+-- The Levitate magnitude that makes the engine's flying speed reach the
+-- Rappel Climb Speed setting (Npc::getMaxSpeed solved for Levitate), at least
+-- the suite's 1. Read once per hang.
+local function rappelLevitation(target)
+    local A = types.Actor
+    local speed = A.stats.attributes.speed(self).modified
+    local capacity = A.getCapacity(self)
+    local encumbrance = capacity > 0 and math.max(0, A.getEncumbrance(self)) / capacity or 1
+    local minimum, maximum = core.getGMST("fMinFlySpeed"), core.getGMST("fMaxFlySpeed")
+    local burden = 1 - core.getGMST("fEncumberedMoveEffect") * math.min(encumbrance, 1)
+    local scale = self.scale or 1
+    if burden <= 0 or maximum <= minimum or scale <= 0 then return RAPPEL_LEVITATION_MAGNITUDE end
+    local needed = (target / scale / burden - minimum) / (0.01 * (maximum - minimum)) - speed
+    return math.max(RAPPEL_LEVITATION_MAGNITUDE, math.min(RAPPEL_LEVITATION_MAX, math.ceil(needed)))
+end
+
+-- A hang is a two-point path: a vertical line through the hang point, from
+-- the head just under the anchor down to the rope's reach. The engine moves
+-- the player along it (collision included); Climb stops it at either end, at
+-- an overhang and short of the ground.
+local function beginRappel()
+    local anchor = state.hanging.anchorPosition
+    local hang = state.hanging.position or self.position
+    local topZ = anchor.z - RAPPEL_HEAD_CLEARANCE - PLAYER_HEIGHT
+    local reach = math.max(0, settings.maxRange() - (anchor.z - topZ))
+    local speed = settings.rappelClimbSpeed()
+    state.hanging.climb = ClimbCore.Climb.new{
+        path = function(arclength)
+            return { x = hang.x, y = hang.y, z = topZ - arclength }, { x = 0, y = 0, z = -1 }
+        end,
+        length = reach,
+        minS = math.min(0, topZ - self.position.z),   -- a hang that starts above the top may still climb down
+        speeds = { up = speed, down = speed },
+        -- Wider than Rope Arrow's 0.1: a straight vertical line has no kinks
+        -- to reverse on, and the small pitch corrections as the lean toward
+        -- the line fades should not stop the rappel for a frame each.
+        tolerance = 0.3,
+        blocked = function(position, direction)
+            local p = util.vector3(position.x, position.y, position.z)
+            if direction.z > 0 then
+                local headroom = nearby.castRay(p + util.vector3(0, 0, PLAYER_HEIGHT * 0.5),
+                    p + util.vector3(0, 0, PLAYER_HEIGHT + RAPPEL_HEAD_CLEARANCE),
+                    { collisionType = HOOKSHOT_PHY, ignore = self })
+                if headroom.hit then return "headroom" end
+            elseif direction.z < 0 then
+                local ground = nearby.castRay(p, p - util.vector3(0, 0, RAPPEL_GROUND_CLEARANCE),
+                    { collisionType = HOOKSHOT_PHY, ignore = self })
+                if ground.hit then return "ground" end
+            end
+            return nil
+        end,
+    }
+    state.hanging.settleTime = 0
+    state.hanging.nativeSpeed, state.hanging.speedAge = nil, nil
+    Owned.acquire(OWN_HANG, LEVITATE, rappelLevitation(speed))
+    leaveRopeAsked, leaveRopePressed = false, false
+    HangCamera.begin()
+end
+
+-- Every way out of HANGING passes here (setMode): the climb goes, and the
+-- actor turns to where the view looked before the camera mode comes back.
+local function endRappel()
+    state.hanging.climb = nil
+    if HangCamera.isActive() then
+        local turn = HangCamera.release(self.rotation:getYaw(), self.rotation:getPitch())
+        if turn then
+            self.controls.yawChange = turn.yawChange
+            self.controls.pitchChange = turn.pitchChange
+        end
+        self.controls.movement = 0
+        self.controls.sideMovement = 0
+    end
+end
+
 -- Single choke point for state.mode, so playerAnim sees every transition.
 local function setMode(newMode)
     if state.mode == newMode then return end
@@ -561,14 +766,18 @@ local function setMode(newMode)
 
     local oldMode = state.mode
     state.mode = newMode
+    if oldMode == HookshotState.HANGING then endRappel() end
+    if ENDS_DESCENT[newMode] then endDescent() end
     syncFlowYield()
     Anim.onStateChange(newMode, oldMode, state)
 
     -- Fire shares the Attack key, so combat is suppressed from DRAWN until IDLE.
     if newMode == HookshotState.DRAWN then
+        if oldMode == HookshotState.IDLE then lowerStance() end
         setCombatControlsSuppressed(true)
     elseif newMode == HookshotState.IDLE then
         setCombatControlsSuppressed(false)
+        releaseStance()
     end
 end
 
@@ -590,8 +799,14 @@ end
 -- RETICLE TARGETING LOGIC
 -- ==============================================
 -- Reticle visibility and lock-on animation; no raycasting.
+-- A game menu (Esc menu, inventory, journal, dialogue...) is open. Hookshot's
+-- own item menu is the exception: it runs in Interface mode on purpose.
+local function gameMenuOpen()
+    return I.UI.getMode() ~= nil and state.mode ~= HookshotState.ITEM_MENU
+end
+
 local function updateReticleVisibility(deltaSeconds)
-    if state.mode ~= HookshotState.DRAWN then
+    if state.mode ~= HookshotState.DRAWN or gameMenuOpen() then
         Reticle:hide()
         return
     end
@@ -757,8 +972,17 @@ local function handleSequenceCompletion(event)
     local ragdoll = event.ragdoll
 
     if event.type == "ITEM_PULL_COMPLETE" then
-        debugPrint("Item pull complete - opening item menu")
         ambient.stopSoundFile(settings.sounds.fire)
+        -- Stopped short (stuck on something): no menu at a distance, let it fall.
+        local item = ragdoll.target
+        if item and item:isValid() and (item.position - self.position):length() > ITEM_MENU_REACH then
+            debugPrint("Item pull stopped short - dropping it")
+            if not Physics.addSequence(ragdoll, Physics.createDropSequence()) then
+                setMode(HookshotState.IDLE)
+            end
+            return
+        end
+        debugPrint("Item pull complete - opening item menu")
 
         state.itemMenu.item = ragdoll.target
         state.itemMenu.ragdoll = ragdoll
@@ -780,7 +1004,12 @@ local function handleSequenceCompletion(event)
 
         if landingData.isHang then
             local distanceToTarget = (self.position - landingData.position):length()
-            local arrivalThreshold = 100
+            -- The pull may stop off the hang point along its diagonal approach;
+            -- the hang then walks there natively (settle, collision-aware) and
+            -- the rappel line takes any height left. 160, not 100: pulls that
+            -- stopped 100-110 short were turned into a "blocked" drop in the
+            -- engine (hs_check L, hs_leaverope), though the walk covers them.
+            local arrivalThreshold = 160
 
             if distanceToTarget > arrivalThreshold then
                 debugPrint("Blocked before reaching rappel point - distance:", distanceToTarget)
@@ -788,13 +1017,13 @@ local function handleSequenceCompletion(event)
                 setMode(HookshotState.LANDING)
                 state.landing.timeRemaining = LANDING_DURATION
                 state.landing.targetYaw = landingData.yaw
+                armDescent()
             else
                 debugPrint("Entering HANGING state (distance to target:", distanceToTarget, ")")
                 state.hanging.position = landingData.position
                 state.hanging.yaw = landingData.yaw
                 state.hanging.anchorPosition = landingData.anchorPosition or landingData.position
                 state.hanging.currentRopeLength = 0
-                state.hanging.levitationApplied = false
                 state.hanging.pitchOverride = 0
                 state.hanging.isMoving = false
                 state.hanging.settling = true
@@ -813,12 +1042,7 @@ local function handleSequenceCompletion(event)
                 -- Set before setMode so the first hang pose is idle.
                 setMode(HookshotState.HANGING)
 
-                local activeEffects = types.Actor.activeEffects(self)
-                if activeEffects and not state.hanging.levitationApplied then
-                    activeEffects:modify(RAPPEL_LEVITATION_MAGNITUDE, core.magic.EFFECT_TYPE.Levitate)
-                    state.hanging.levitationApplied = true
-                    debugPrint("Levitation applied for hanging state")
-                end
+                beginRappel()
 
                 setMovementControlsOverridden(true)
                 self.controls.yawChange = 0
@@ -826,7 +1050,8 @@ local function handleSequenceCompletion(event)
 
                 setCombatControlsSuppressed(true)
 
-                ui.showMessage("W to ascend, S to descend, Space to drop")
+                ui.showMessage(I.RopeArrowPlayer_v1 and "W to ascend, S to descend, Space to drop, Activate to leave a rope"
+                    or "W to ascend, S to descend, Space to drop")
             end
         elseif event.handoff then
             -- Released short of the aim point: finish with engine movement.
@@ -857,6 +1082,8 @@ local function handleSequenceCompletion(event)
             setMode(HookshotState.LANDING)
             state.landing.timeRemaining = LANDING_DURATION
             state.landing.targetYaw = nil
+            -- A pull that stopped short leaves the player in the air.
+            armDescent()
         end
     end
 end
@@ -1001,15 +1228,71 @@ end
 -- Track Jump trigger for rappel release (Jump is a built-in trigger)
 local jumpPressedForRappel = false
 
+-- ==============================================
+-- LEAVE A ROPE (Rope Arrow's anchor contract, design 6.6)
+-- ==============================================
+-- Activate while hanging asks Rope Arrow to hang one of its ropes from the
+-- dart's point: one rope arrow from the inventory becomes the anchor, placed
+-- as a shot would be, and the rope stays after the hookshot lets go. The
+-- request carries the anchor's shape (where, the surface's normal, the
+-- direction the dart came from, the surface kind, where it was fired from);
+-- Rope Arrow answers with RopeArrow_LeaveRopeResult_v1.
+local LEAVE_ROPE_EVENT = "RopeArrow_LeaveRope_v1"
+
+local function surfaceCategory(object)
+    if object == nil then return "terrain" end
+    if types.Static.objectIsInstance(object) then return "static" end
+    return nil
+end
+
+local function leaveRope()
+    if leaveRopeAsked then return end
+    if I.RopeArrowPlayer_v1 == nil then
+        ui.showMessage("Leaving a rope needs Rope Arrow")
+        return
+    end
+    local rope = state.rope
+    local anchor = state.hanging.anchorPosition
+    local category = surfaceCategory(rope.surfaceObject)
+    local direction = rope.approachDir
+    if anchor == nil or direction == nil or category == nil then
+        ui.showMessage("A rope can't be left here")
+        return
+    end
+    leaveRopeAsked = true
+    core.sendGlobalEvent(LEAVE_ROPE_EVENT, {
+        source = self.object,
+        position = anchor,
+        normal = rope.hitNormal or util.vector3(0, 0, -1),
+        direction = direction,
+        hitCategory = category,
+        firingPosition = rope.launchPosition,
+    })
+end
+
+local function onLeaveRopeResult(data)
+    if type(data) ~= "table" then return end
+    if data.ok then
+        ui.showMessage("Rope left on the anchor")
+    elseif data.reason == "no_rope_arrow" then
+        ui.showMessage("You have no rope arrows")
+        leaveRopeAsked = false
+    else
+        ui.showMessage("Rope Arrow refused the rope (" .. tostring(data.reason) .. ")")
+        leaveRopeAsked = false
+    end
+end
+
 local function updateHangingState(deltaSeconds)
     if state.mode ~= HookshotState.HANGING then return end
 
-    -- W/S range actions, or the custom boolean actions.
-    local moveUpBuiltin = input.getRangeActionValue('MoveForward') > 0
-    local moveDownBuiltin = input.getRangeActionValue('MoveBackward') > 0
-    local moveUpCustom = input.getBooleanActionValue('HookshotRappelUp')
-    local moveDownCustom = input.getBooleanActionValue('HookshotRappelDown')
-    local releaseCustom = input.getBooleanActionValue('HookshotRappelRelease')
+    -- W/S range actions, or the custom boolean actions; none while a menu is open.
+    local keys = not gameMenuOpen()
+    local moveUpBuiltin = keys and input.getRangeActionValue('MoveForward') > 0
+    local moveDownBuiltin = keys and input.getRangeActionValue('MoveBackward') > 0
+    local moveUpCustom = keys and input.getBooleanActionValue('HookshotRappelUp')
+    local moveDownCustom = keys and input.getBooleanActionValue('HookshotRappelDown')
+    local releaseCustom = keys and input.getBooleanActionValue('HookshotRappelRelease')
 
     local moveUp = moveUpBuiltin or moveUpCustom
     local moveDown = moveDownBuiltin or moveDownCustom
@@ -1022,6 +1305,11 @@ local function updateHangingState(deltaSeconds)
             tostring(moveUp), tostring(moveDown), tostring(releasePressed),
             input.getRangeActionValue('MoveForward'), input.getRangeActionValue('MoveBackward'),
             tostring(moveUpCustom), tostring(moveDownCustom)))
+    end
+
+    if leaveRopePressed then
+        leaveRopePressed = false
+        leaveRope()
     end
 
     if releasePressed then
@@ -1041,110 +1329,66 @@ local function updateHangingState(deltaSeconds)
         return
     end
 
-    -- Settle under the anchor first; climbing follows from wherever it stops.
+    local climb = state.hanging.climb
+    if not climb then
+        debugPrint("ERROR: hanging without a climb")
+        return
+    end
+    -- Speed, Levitate, encumbrance and three GMSTs: read twice a second, not
+    -- every frame (they change with an equip or a spell, not mid-climb).
+    local h = state.hanging
+    h.speedAge = (h.speedAge or math.huge) + deltaSeconds
+    if h.speedAge >= 0.5 or h.nativeSpeed == nil then
+        h.nativeSpeed = ClimbCore.readNativeSpeed(types, core, self, 1)
+        h.speedAge = 0
+    end
+    local nativeSpeed = h.nativeSpeed
+    local facing = util.vector3(math.sin(state.hanging.yaw or 0), math.cos(state.hanging.yaw or 0), 0)
+    local actor = { position = currentPos, yaw = self.rotation:getYaw(), pitch = self.rotation:getPitch(),
+        nativeSpeed = nativeSpeed, facing = facing }
+
+    -- Settle under the anchor first, by walking in the air to the hang point:
+    -- a pull may stop up to 100 off it. Climbing follows from wherever it stops.
     if state.hanging.settling then
         local target = state.hanging.position
         local toTarget = target and util.vector3(target.x - currentPos.x, target.y - currentPos.y, 0)
         local dist = toTarget and toTarget:length() or 0
-        if dist <= HANG_SETTLE_DONE then
+        state.hanging.settleTime = (state.hanging.settleTime or 0) + deltaSeconds
+        if dist <= HANG_SETTLE_DONE or state.hanging.settleTime >= HANG_SETTLE_TIMEOUT then
             state.hanging.settling = false
+            if dist > HANG_SETTLE_DONE then debugPrint("Hang settle stopped", dist, "short of the hang point") end
         else
-            local step = math.min(HANG_SETTLE_SPEED * deltaSeconds, dist)
-            local dir = toTarget * (1 / dist)
-            -- Body-high probe along the move: never settle into a wall.
-            local mid = currentPos + util.vector3(0, 0, PLAYER_HEIGHT * 0.5)
-            local probe = nearby.castRay(mid, mid + dir * (step + 32),
-                { collisionType = HOOKSHOT_PHY, ignore = self })
-            if probe.hit then
-                debugPrint("Hang settle blocked,", dist, "short of the hang point")
-                state.hanging.settling = false
-            else
-                core.sendGlobalEvent('ragdollTeleport', { object = self.object, newPos = currentPos + dir * step })
-                Anim.updateHanging(state.hanging)
-                return
+            local magnitude = nativeSpeed and ClimbCore.nativeControlMagnitude(1, nativeSpeed,
+                math.min(HANG_SETTLE_SPEED, dist / math.max(deltaSeconds, 1e-3)), 1)
+            local frame = magnitude and magnitude > 0 and ClimbCore.traversalFrame(actor.yaw, actor.pitch,
+                toTarget, facing, magnitude, 1, nil)
+            if frame then
+                self.controls.yawChange = frame.yawChange
+                self.controls.pitchChange = frame.pitchChange
+                self.controls.movement = frame.movement
+                self.controls.sideMovement = frame.sideMovement
             end
+            Anim.updateHanging(state.hanging)
+            return
         end
     end
 
     local currentRopeLength = (anchorPos - currentPos):length()
     state.hanging.currentRopeLength = currentRopeLength
 
-    if moveUp then
-        debugPrint("moveUp detected, attempting to ascend")
-        -- Pose follows the key, even when blocked.
-        state.hanging.pitchOverride = -1.0
-        state.hanging.isMoving = true
-
-        -- Clamp the head, not the feet, against the anchor.
-        local playerZ = currentPos.z
-        local anchorZ = anchorPos.z
-        local headZ = playerZ + PLAYER_HEIGHT
-        local maxStep = (anchorZ - RAPPEL_HEAD_CLEARANCE) - headZ
-
-        if maxStep <= 0 then
-            debugPrint("At anchor height, cannot ascend further (headZ =", headZ, "anchorZ =", anchorZ, ")")
-        else
-            local step = math.min(settings.rappelClimbSpeed() * deltaSeconds, maxStep)
-
-            -- Headroom for geometry other than the anchor.
-            local headroom = nearby.castRay(
-                currentPos + util.vector3(0, 0, PLAYER_HEIGHT * 0.5),
-                currentPos + util.vector3(0, 0, PLAYER_HEIGHT + step + RAPPEL_HEAD_CLEARANCE),
-                {
-                    collisionType = HOOKSHOT_PHY,
-                    ignore = self
-                }
-            )
-
-            if headroom.hit then
-                local allowed = (headroom.hitPos.z - RAPPEL_HEAD_CLEARANCE) - headZ
-                step = math.min(step, math.max(allowed, 0))
-                debugPrint("Headroom limited ascent, step =", step)
-            end
-
-            if step <= 0 then
-                debugPrint("Blocked overhead, cannot ascend further")
-            else
-                local newPos = currentPos + util.vector3(0, 0, step)
-                core.sendGlobalEvent('ragdollTeleport', { object = self.object, newPos = newPos })
-                debugPrint("Ascending, step =", step)
-            end
-        end
-
-    elseif moveDown then
-        debugPrint("moveDown detected, attempting to descend")
-        state.hanging.pitchOverride = 1.0
-        state.hanging.isMoving = true
-
-        if currentRopeLength >= settings.maxRange() then
-            debugPrint("At max rope length, cannot descend further")
-        else
-            local groundCheck = nearby.castRay(
-                currentPos,
-                currentPos - util.vector3(0, 0, 100),
-                {
-                    collisionType = HOOKSHOT_PHY,
-                    ignore = self
-                }
-            )
-
-            if groundCheck.hit and (currentPos.z - groundCheck.hitPos.z) < 50 then
-                debugPrint("Near ground, cannot descend further")
-            else
-                local step = settings.rappelClimbSpeed() * deltaSeconds
-                if groundCheck.hit then
-                    step = math.min(step, (currentPos.z - groundCheck.hitPos.z) - 50)
-                end
-                step = math.max(step, 0)
-                local newPos = currentPos - util.vector3(0, 0, step)
-                core.sendGlobalEvent('ragdollTeleport', { object = self.object, newPos = newPos })
-                debugPrint("Descending, step =", step)
-            end
-        end
-
-    else
-        state.hanging.pitchOverride = 0
-        state.hanging.isMoving = false
+    -- Pose follows the key, even when blocked.
+    local vertical = moveUp and 1 or (moveDown and -1 or 0)
+    state.hanging.pitchOverride = -vertical
+    state.hanging.isMoving = vertical ~= 0
+    local step = climb:step(deltaSeconds, { vertical = vertical }, actor)
+    local c = step.controls
+    self.controls.yawChange = c.yawChange
+    self.controls.pitchChange = c.pitchChange
+    self.controls.movement = c.movement
+    self.controls.sideMovement = c.sideMovement
+    self.controls.jump = false
+    if step.blocked and vertical ~= 0 then
+        debugPrint("Rappel blocked:", step.blocked)
     end
 
     -- Per frame: the hang pose follows the keys, not a mode change.
@@ -1152,14 +1396,7 @@ local function updateHangingState(deltaSeconds)
 end
 
 local function clearHangingLevitation()
-    if state.hanging.levitationApplied then
-        local activeEffects = types.Actor.activeEffects(self)
-        if activeEffects then
-            activeEffects:modify(-RAPPEL_LEVITATION_MAGNITUDE, core.magic.EFFECT_TYPE.Levitate)
-            debugPrint("Levitation cleared from hanging state")
-        end
-        state.hanging.levitationApplied = false
-    end
+    Owned.release(OWN_HANG, LEVITATE)
 end
 
 releaseFromHang = function()
@@ -1172,9 +1409,10 @@ releaseFromHang = function()
 
     setCombatControlsSuppressed(false)
 
-    setMode(HookshotState.LANDING)
-    state.landing.timeRemaining = LANDING_DURATION
-    state.landing.targetYaw = state.hanging.yaw
+    -- Letting go on purpose is an ordinary fall with the player in control,
+    -- as in Rope Arrow (its D5): straight to IDLE, no LANDING lock, no safe
+    -- descent, and FLOW free at once.
+    setMode(HookshotState.IDLE)
 
     state.hanging.position = nil
     state.hanging.yaw = nil
@@ -1198,20 +1436,11 @@ end
 local SWING_GRAVITY = Physics.GRAVITY
 
 local function applySwingLevitation()
-    if state.swing.levitationApplied then return end
-    local fx = types.Actor.activeEffects(self)
-    if not fx then return end
-    fx:modify(RAPPEL_LEVITATION_MAGNITUDE, core.magic.EFFECT_TYPE.Levitate)
-    state.swing.levitationApplied = true
+    Owned.acquire(OWN_SWING, LEVITATE, RAPPEL_LEVITATION_MAGNITUDE)
 end
 
 local function clearSwingLevitation()
-    if not state.swing.levitationApplied then return end
-    state.swing.levitationApplied = false
-    local fx = types.Actor.activeEffects(self)
-    if fx then
-        fx:modify(-RAPPEL_LEVITATION_MAGNITUDE, core.magic.EFFECT_TYPE.Levitate)
-    end
+    Owned.release(OWN_SWING, LEVITATE)
 end
 
 local function clearTetherState()
@@ -1457,21 +1686,30 @@ local function onUpdate(deltaSeconds)
     updateSwingState(deltaSeconds)
     updateLandingState(deltaSeconds)
     updateHangingState(deltaSeconds)
+    updateDescent(deltaSeconds)
+    HangCamera.update(deltaSeconds)
+    if state.mode ~= HookshotState.IDLE then holdStance() end
+    readyPendingStance()
     updateActiveRope(deltaSeconds)
     updateReticleVisibility(deltaSeconds)
     -- Catches every way out of a hold, including the ones that do not pass
     -- through setMode (a rope phase ending, an override released).
     syncFlowYield()
+    Anim.tick()
 end
 
 local function onSave()
     -- The hook is not persisted; only what onLoad needs to undo overrides.
     return {
-        version = 1,
+        version = 2,
         combatControlsSuppressed = state.ownedOverrides.combatControlsSuppressed,
         movementControlsOverridden = state.ownedOverrides.movementControlsOverridden,
-        levitationApplied = state.hanging.levitationApplied
-            or state.swing.levitationApplied,
+        -- { [owner] = { [effect] = amount } }: what the save carries on the actor.
+        effects = Owned.onSave(),
+        -- The camera mode to give back if the save was made hanging (Static).
+        cameraMode = HangCamera.savedMode(),
+        -- The weapon or spell the hookshot put away, to ready again.
+        stance = stance.toRestore or stance.pending,
         animationActive = Anim.isActive(),
         crosshairHidden = Reticle:isVisible(),
     }
@@ -1485,23 +1723,45 @@ local function onLoad(savedData)
         or state.ownedOverrides.combatControlsSuppressed
     local restoreMovementControls = saved.movementControlsOverridden == true
         or state.ownedOverrides.movementControlsOverridden
-    local removeLevitation = saved.levitationApplied == true
-        or state.hanging.levitationApplied
-        or state.swing.levitationApplied
     local resetAnimation = saved.animationActive == true or Anim.isActive()
     local restoreCrosshair = saved.crosshairHidden == true or Reticle:isVisible()
 
     ambient.stopSoundFile(settings.sounds.fire)
 
-    if removeLevitation then
-        local activeEffects = types.Actor.activeEffects(self)
-        if activeEffects then
-            activeEffects:modify(-RAPPEL_LEVITATION_MAGNITUDE, core.magic.EFFECT_TYPE.Levitate)
-        end
+    -- The save carried these on the actor: book them, then give back the
+    -- holds that do not resume. A player saved hanging or swinging (or still
+    -- falling) loads in the air, so the descent carries on until they land.
+    Owned.onLoad(saved.effects)
+    local wasHeld = Owned.owned(OWN_HANG, LEVITATE) > 0
+        or Owned.owned(OWN_SWING, LEVITATE) > 0
+        or Owned.owned(OWN_DESCENT, SLOW_FALL) > 0
+    if saved.effects == nil and saved.levitationApplied == true then
+        -- version 1: one Levitate at the rappel magnitude, by flag.
+        types.Actor.activeEffects(self):modify(-RAPPEL_LEVITATION_MAGNITUDE, LEVITATE)
+        wasHeld = true
     end
-    state.hanging.levitationApplied = false
-    state.swing.levitationApplied = false
+    Owned.release(OWN_HANG)
+    Owned.release(OWN_SWING)
+    if wasHeld then
+        -- Not armDescent: ground and swimming are not settled during a load.
+        -- updateDescent ends it once the player is settled on the ground.
+        Owned.acquire(OWN_DESCENT, SLOW_FALL, SAFE_DESCENT_SLOW_FALL)
+    end
+    state.descent.elapsed, state.descent.groundedFor = 0, 0
     clearTetherState()
+    -- A save made hanging: the camera was the hang's Static orbit.
+    if HangCamera.isActive() then
+        HangCamera.finish()
+    elseif saved.cameraMode ~= nil and camera.getMode() == camera.MODE.Static then
+        camera.setMode(saved.cameraMode, true)
+    end
+    state.hanging.climb = nil
+    -- A save made with the hookshot out: the load is IDLE, so ready it again
+    -- (Rope Arrow readies a loaded stance the same way).
+    stance.toRestore = nil
+    stance.pending = (saved.stance == "Weapon" or saved.stance == "Spell") and settings.restoreStance()
+        and saved.stance or nil
+    stance.settled = false
 
     if restoreMovementControls then
         setMovementControlsOverridden(false)
@@ -1702,6 +1962,8 @@ local function drawHookshot()
     ambient.playSoundFile(settings.sounds.toggle)
     ambient.playSoundFile(settings.sounds.set)
 
+    -- Max Range can be raised in game; SharedRay only ever lengthens its ray.
+    if I.SharedRay then I.SharedRay.requestDistance(settings.maxRange()) end
     setMode(HookshotState.DRAWN)
     debugPrint("State changed to DRAWN")
 end
@@ -1714,20 +1976,50 @@ local function deactivateHookshotDrawnState()
     debugPrint("State changed to IDLE")
 end
 
--- Take a Seat (v0.44+) holds the player: seated, lying, or still getting up.
--- Drawing or firing then would pull or launch a seated body out of its pose
--- with collision off (Take a Seat docs/tickets/0010).
-local function seatedByTakeASeat()
+-- Another mod holds the player, so drawing or firing would pull or launch a
+-- body out of someone else's hold. Asked of each holder directly, then of
+-- FLOW's holder registry when it has one (I.Flow.getHolders), which covers any
+-- mod that yields FLOW. No pcall: a broken interface raises, and nothing draws
+-- or fires, which is the safe direction.
+--   Take a Seat (v0.44+): seated, lying, or still getting up; drawn or fired,
+--     a seated body leaves its pose with collision off (TaS tickets/0010).
+--   Rope Arrow: on a rope. A fire teleports the player off it; even a draw
+--     plays hookaim on the torso, and Rope Arrow stops its climb animation
+--     for the rest of that climb. holdsPlayer() where it exists, else
+--     status().mounted (builds before 2026-12-10).
+local function heldByAnother()
     local T = I.TakeASeat
-    if not (T and T.isBusy) then return false end
-    return T.isBusy() == true
+    if T and T.isBusy and T.isBusy() == true then
+        return "Get up first"
+    end
+    local R = I.RopeArrowPlayer_v1
+    if R then
+        local onRope
+        if R.holdsPlayer then
+            onRope = R.holdsPlayer() == true
+        elseif R.status then
+            local s = R.status()
+            onRope = type(s) == "table" and s.mounted == true
+        end
+        if onRope then return "Let go of the rope first" end
+    end
+    local F = I.Flow
+    if F and F.getHolders then
+        for name in pairs(F.getHolders()) do
+            if name ~= FLOW_OWNER then
+                return "You can't use the hookshot now"
+            end
+        end
+    end
+    return nil
 end
 
 local function fireHookshot()
     debugPrint("=== fireHookshot called ===")
 
-    if seatedByTakeASeat() then
-        ui.showMessage("Get up first")
+    local heldBy = heldByAnother()
+    if heldBy then
+        ui.showMessage(heldBy)
         return
     end
 
@@ -1790,6 +2082,7 @@ local function fireHookshot()
         hitPosition = hitPos,
         hitNormal = hitNormal,
         approachDir = approachDir,
+        surfaceObject = state.targeting.impact and state.targeting.impact.hitObject or nil,
         playerYaw = playerYaw,
         cameraPos = state.targeting.cameraPos,
         cameraPitch = state.targeting.cameraPitch,
@@ -1823,9 +2116,12 @@ end
 local function tryActivateHookshot()
     debugPrint("=== tryActivateHookshot called, current mode =", state.mode)
 
-    if state.mode == HookshotState.IDLE and seatedByTakeASeat() then
-        ui.showMessage("Get up first")
-        return
+    if state.mode == HookshotState.IDLE then
+        local heldBy = heldByAnother()
+        if heldBy then
+            ui.showMessage(heldBy)
+            return
+        end
     end
 
     if state.mode == HookshotState.DRAWN then
@@ -1859,18 +2155,20 @@ end
 -- ==============================================
 
 input.registerTriggerHandler('HookshotActivate', async:callback(function()
+    if gameMenuOpen() then return end
     debugPrint("HookshotActivate trigger FIRED!")
     tryActivateHookshot()
 end))
 
 input.registerTriggerHandler('HookshotSheath', async:callback(function()
+    if gameMenuOpen() then return end
     debugPrint("HookshotSheath trigger FIRED!")
     trySheathHookshot()
 end))
 
 -- Fire on the Attack/Use action; called on change, so once per press.
 input.registerActionHandler('Use', async:callback(function(value)
-    if not value then return end
+    if not value or gameMenuOpen() then return end
 
     if state.mode == HookshotState.DRAWN then
         debugPrint("Use (Attack) pressed while DRAWN - firing hookshot")
@@ -1887,9 +2185,16 @@ end))
 
 -- Jump trigger handler for hang release (Space to drop - built-in fallback)
 input.registerTriggerHandler('Jump', async:callback(function()
-    if state.mode == HookshotState.HANGING then
+    if state.mode == HookshotState.HANGING and not gameMenuOpen() then
         debugPrint("Jump trigger detected while hanging - setting release flag")
         jumpPressedForRappel = true
+    end
+end))
+
+-- Activate while hanging: leave a Rope Arrow rope on the anchor.
+input.registerTriggerHandler('Activate', async:callback(function()
+    if state.mode == HookshotState.HANGING and not gameMenuOpen() then
+        leaveRopePressed = true
     end
 end))
 
@@ -1910,5 +2215,6 @@ return {
     },
     eventHandlers = {
         UiModeChanged = onUiModeChanged,
+        RopeArrow_LeaveRopeResult_v1 = onLeaveRopeResult,
     },
 }
