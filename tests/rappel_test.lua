@@ -96,7 +96,20 @@ local function fly(n, floorZ)
         local c = self.controls
         S.yaw = (S.yaw or 0) + (c.yawChange or 0)
         S.pitch = math.max(-math.pi / 2, math.min(math.pi / 2, (S.pitch or 0) + (c.pitchChange or 0)))
-        local v = nativeSpeed()
+        -- Where the speed comes from (character.cpp): a pose above Movement on
+        -- the legs owns the root, and the player moves at its root motion
+        -- (Bip01 +202.3 per loop at speed 1 in the climb loops, none in the
+        -- idle hang), whatever the controls ask; below it, the walk drives at
+        -- the native flying speed.
+        local v
+        if (S.poseLegs or 0) > 5 then
+            local rooted = (S.pose == "hookhangup" or S.pose == "hookhangdwn")
+            v = rooted and 202.3 * (S.poseSpeed or 1) or 0
+            local m = math.abs(c.movement or 0) + math.abs(c.sideMovement or 0)
+            if m > 0 then v = v / m end      -- direction from the controls, speed from the clip
+        else
+            v = nativeSpeed()
+        end
         local f, sd = (c.movement or 0) * v, (c.sideMovement or 0) * v
         local cp, sp = math.cos(S.pitch), math.sin(S.pitch)
         local x = S.pos.x + (math.sin(S.yaw) * cp * f + math.cos(S.yaw) * sd) * DT
@@ -134,6 +147,9 @@ local down = z0 - S.pos.z
 check("S descends (no teleports)", down > 150 and teleports() == 0, ("%.0f down, %d teleports"):format(down, teleports()))
 check("...at about the rappel speed (400/s)", down > 300 and down < 410, ("%.0f in 1 s"):format(down))
 check("...pitched to travel (|pitch| > 1.3)", math.abs(S.pitch or 0) > 1.3, S.pitch)
+check("...the descend loop owns the legs, played at 400/202.3", S.pose == "hookhangdwn" and S.poseLegs > 5
+    and math.abs(S.poseSpeed - 400 / 202.3) < 0.01, ("%s legs %s speed %.2f"):format(S.pose, tostring(S.poseLegs), S.poseSpeed or 0))
+check("...and the Levitate stays at 1 (the clip sets the speed)", S.effects.levitate == 1, S.effects.levitate)
 local z1 = S.pos.z
 S.range = { MoveForward = 1 }
 fly(30)
@@ -186,5 +202,21 @@ H.onLoad(saved)
 check("onLoad: third person again", S.cameraMode == 1, S.cameraMode)
 S.onGround = true
 frames(30)
+
+realPrint("\nF. a beast race: the same root-motion rappel")
+S.race = 'argonian'
+fire(v3(600, 0, 0))
+S.onGround = false
+until_(240, function() return override end)
+fly(60)
+S.range = { MoveBackward = 1 }
+local zb = S.pos.z
+fly(30)
+check("Argonian: the descend loop owns the legs too", S.pose == "hookhangdwn" and S.poseLegs > 5, tostring(S.pose) .. " " .. tostring(S.poseLegs))
+check("...Levitate 1", S.effects.levitate == 1, S.effects.levitate)
+check("...and descends", S.pos.z < zb - 100, ("%.0f down"):format(zb - S.pos.z))
+S.range = {}
+S.race = nil
+S.onGround = true; S.triggers['Jump'](); fly(30)
 
 realPrint(("\n%d passed, %d failed"):format(pass, fail))

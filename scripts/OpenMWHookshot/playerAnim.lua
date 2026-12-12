@@ -35,8 +35,10 @@ local SPEED = {
     hookgo      = 1.0,  -- 0.667s
     hookoff     = 1.5,  -- 1.000s clip over the <=0.8s handoff window
     hookhang    = 0.4,  -- 0.167s loop, 6Hz at speed 1
-    hookhangup  = 0.5,  -- 0.333s loop
-    hookhangdwn = 0.5,  -- 0.333s loop
+    -- 1.0s loops (2026-12-12). With root motion they play at rappel speed /
+    -- Anim.HANG_LOOP_ROOT_SPEED instead (updateHanging); this is the beast set's.
+    hookhangup  = 0.5,
+    hookhangdwn = 0.5,
 }
 
 -- PRIORITIES. The right arm is the firing arm, so it takes the highest value in
@@ -83,6 +85,19 @@ local HANG_PRIORITY = {
     [anim.BONE_GROUP.LowerBody] = anim.PRIORITY.Jump,
 }
 
+-- The climb and descend loops carry root motion on Bip01 (+202.3 forward per
+-- 1.0 s loop at speed 1, the 2026-12-12 export, base and female sets; the
+-- beast set +203.6 up and +201.4 down, moved onto Bip01 from the Pelvis). The
+-- engine takes movement only from Bip01's X/Y (setAccumulation(1,1,0)), and
+-- the rappel pitches the actor about 90 degrees, so that forward root motion
+-- becomes the climb (descending, the engine turns it backward). While such a
+-- loop plays the hang pose owns the legs and the root, so it replaces the
+-- walk: full body, the legs above Movement, at the FULLBODY values.
+-- HANG_PRIORITY (legs below Movement) is the walk-driven rappel's.
+-- A scripted clip is not speed-matched (adjustSpeedMult is the engine's
+-- movement group only), so its playback speed is the rappel speed over this.
+Anim.HANG_LOOP_ROOT_SPEED = 202.3
+
 -- Upper body only: legs stay under locomotion.
 local UPPERBODY_PRIORITY = {
     [anim.BONE_GROUP.RightArm] = anim.PRIORITY.Torch,
@@ -108,6 +123,7 @@ local wasPlaying = false
 -- issued, without this file needing to know which hookshot state produced it.
 local currentPriority = nil
 local currentBlendMask = nil
+local currentSpeed = nil
 
 -- A held pose stays as a state after its last frame, so "has a state" is the
 -- test, not isPlaying. getCurrentTime is nil once a rebuild has cleared it.
@@ -121,7 +137,7 @@ local function releaseGroup(group)
 end
 
 -- Order: bookkeeping, play, then release the outgoing pose.
-local function playPose(group, priority, blendMask)
+local function playPose(group, priority, blendMask, speed)
     if not group then return end
     -- The cached name is not enough on its own: a model rebuild clears every
     -- animation state (Animation::clearAnimSources -> mStates.clear()), so
@@ -129,13 +145,15 @@ local function playPose(group, priority, blendMask)
     --
     -- The mask is part of the identity: the same clip moves from upper body to
     -- full body when a shot turns into a pull, and that has to replay it.
-    if currentGroup == group and currentBlendMask == blendMask
-        and anim.isPlaying(self, group) then return end
+    speed = speed or SPEED[group] or 1
+    if currentGroup == group and currentBlendMask == blendMask and currentPriority == priority
+        and currentSpeed == speed and anim.isPlaying(self, group) then return end
 
     local outgoing = currentGroup
     currentGroup = group
     currentPriority = priority
     currentBlendMask = blendMask
+    currentSpeed = speed
 
     issuing = true
     I.AnimationController.playBlendedAnimation(group, {
@@ -143,7 +161,7 @@ local function playPose(group, priority, blendMask)
         stopKey = "stop",
         priority = priority,
         blendMask = blendMask,
-        speed = SPEED[group] or 1,
+        speed = speed,
         loops = LOOPING[group] and 1000000 or 0,
         forceLoop = true,
         autoDisable = false,
@@ -170,7 +188,7 @@ local rebuildRestores = 0
 local function onEnginePlay()
     if issuing or not wasPlaying or not currentGroup then return end
     if hasState(currentGroup) then return end
-    playPose(currentGroup, currentPriority, currentBlendMask)
+    playPose(currentGroup, currentPriority, currentBlendMask, currentSpeed)
     rebuildRestores = rebuildRestores + 1
 end
 
@@ -196,8 +214,8 @@ local function playLoop(group)
     playPose(group, FULLBODY_PRIORITY, FULLBODY_BLEND_MASK)
 end
 
-local function playHang(group)
-    playPose(group, HANG_PRIORITY, FULLBODY_BLEND_MASK)
+local function playHang(group, drives, speed)
+    playPose(group, drives and FULLBODY_PRIORITY or HANG_PRIORITY, FULLBODY_BLEND_MASK, speed)
 end
 
 local function playLoopAlt(group)
@@ -212,20 +230,27 @@ local function stopAnim()
     currentGroup = nil
     currentPriority = nil
     currentBlendMask = nil
+    currentSpeed = nil
     releaseGroup(group)
 end
 
--- hangingData: player.lua's state.hanging. pitchOverride < 0 ascending, > 0 descending.
+-- hangingData: player.lua's state.hanging. pitchOverride < 0 ascending, > 0
+-- descending; isMoving: the rappel is moving the player this frame;
+-- rootMotion: the loops carry root motion, so they drive (full body, at
+-- loopSpeed); else the walk drives and the legs stay below Movement.
 function Anim.updateHanging(hangingData)
     if not hangingData or not hangingData.isMoving then
-        playHang(GROUPS.HANG_IDLE)
+        -- Still: the idle loop has no root motion, so it may own the legs
+        -- either way -- except while settling, when the walk moves the player.
+        playHang(GROUPS.HANG_IDLE, hangingData ~= nil and hangingData.rootMotion and not hangingData.settling)
         return
     end
-
+    local drives = hangingData.rootMotion == true
+    local speed = drives and hangingData.loopSpeed or nil
     if (hangingData.pitchOverride or 0) < 0 then
-        playHang(GROUPS.HANG_UP)
+        playHang(GROUPS.HANG_UP, drives, speed)
     else
-        playHang(GROUPS.HANG_DOWN)
+        playHang(GROUPS.HANG_DOWN, drives, speed)
     end
 end
 

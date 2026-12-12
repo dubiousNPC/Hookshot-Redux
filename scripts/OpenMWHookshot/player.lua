@@ -713,6 +713,8 @@ local function beginRappel()
         -- to reverse on, and the small pitch corrections as the lean toward
         -- the line fades should not stop the rappel for a frame each.
         tolerance = 0.3,
+        -- The climb loops' root motion is forward: travel forward both ways.
+        forwardOnly = true,
         blocked = function(position, direction)
             local p = util.vector3(position.x, position.y, position.z)
             if direction.z > 0 then
@@ -730,7 +732,15 @@ local function beginRappel()
     }
     state.hanging.settleTime = 0
     state.hanging.nativeSpeed, state.hanging.speedAge = nil, nil
-    Owned.acquire(OWN_HANG, LEVITATE, rappelLevitation(speed))
+    -- The climb loops (every set, beast included) carry root motion and move
+    -- the player at their own speed, played at rappel speed / root speed;
+    -- Levitate only has to make the player fly, so it stays at the suite's 1.
+    -- rootMotion false is the walk-driven rappel (legs below Movement, the
+    -- Levitate raised for the speed), kept for clips without root motion.
+    state.hanging.rootMotion = true
+    state.hanging.loopSpeed = speed / Anim.HANG_LOOP_ROOT_SPEED
+    Owned.acquire(OWN_HANG, LEVITATE,
+        state.hanging.rootMotion and RAPPEL_LEVITATION_MAGNITUDE or rappelLevitation(speed))
     leaveRopeAsked, leaveRopePressed = false, false
     HangCamera.begin()
 end
@@ -1376,11 +1386,13 @@ local function updateHangingState(deltaSeconds)
     local currentRopeLength = (anchorPos - currentPos):length()
     state.hanging.currentRopeLength = currentRopeLength
 
-    -- Pose follows the key, even when blocked.
     local vertical = moveUp and 1 or (moveDown and -1 or 0)
     state.hanging.pitchOverride = -vertical
-    state.hanging.isMoving = vertical ~= 0
     local step = climb:step(deltaSeconds, { vertical = vertical }, actor)
+    -- The climb loop plays only while the rappel moves: with root motion it
+    -- is what moves the player, so blocked (top, ground, overhang) or turning
+    -- it is the idle hang, which has none.
+    state.hanging.isMoving = step.moving == true
     local c = step.controls
     self.controls.yawChange = c.yawChange
     self.controls.pitchChange = c.pitchChange

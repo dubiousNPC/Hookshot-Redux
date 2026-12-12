@@ -108,7 +108,7 @@ end
 realPrint("A. let go of a hang on purpose: an ordinary fall")
 check("hanging", hangInAir() ~= nil, tostring(override))
 HANG = lev()
-check("hang Levitate on, once, at the rappel speed's magnitude (97 for 400/s at Speed 50)", lev() == 97, lev())
+check("hang Levitate on, once (1: the climb loops' root motion sets the speed)", lev() == 1, lev())
 check("no SlowFall while hanging", sf() == 0, sf())
 S.triggers['Jump']()
 frames(2)

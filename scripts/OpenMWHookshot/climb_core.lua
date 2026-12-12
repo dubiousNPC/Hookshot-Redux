@@ -18,7 +18,12 @@
 --   traversalFrame(yaw, pitch, direction, facing, magnitude, travelSign, steering, tolerance)
 -- A climber for simple paths:
 --   Climb.new{ path = fn(s) -> point, tangent; length; speeds = { up, down };
---              tolerance; blocked = fn(position, travel, s) -> reason|nil (optional) }
+--              tolerance; blocked = fn(position, travel, s) -> reason|nil (optional);
+--              forwardOnly (optional) }
+--   forwardOnly: always travel forward, facing up to climb and down to
+--   descend. For a climb whose speed comes from a forward root-motion clip:
+--   the engine turns root motion toward the movement animation's direction,
+--   so walking backward would carry a forward clip up, not down.
 --   climb:step(dt, input, actor) -> { controls, arclength, blocked, aligned, moving }
 --     input  { vertical = -1..1 }   (+1 climbs toward s = 0)
 --     actor  { position, yaw, pitch, nativeSpeed, facing (horizontal, optional) }
@@ -313,6 +318,7 @@ function Climb.new(options)
         minS = options.minS or 0,
         tolerance = options.tolerance or C.CLIMB_ENGINE_ALIGNMENT_TOLERANCE,
         blocked = options.blocked,
+        forwardOnly = options.forwardOnly == true,
         pitchSide = 1,
         arclength = nil,
     }, Climb)
@@ -358,6 +364,10 @@ function Climb:step(dt, input, actor)
     end
     -- Travel along the path: up is toward s = 0, against the tangent.
     local travel_sign = vertical > 0 and 1 or -1
+    if self.forwardOnly and vertical ~= 0 then
+        -- movement = pitchSide * travel_sign * ...: positive, i.e. forward.
+        self.pitchSide = travel_sign
+    end
     local blocked
     if vertical > 0 and s <= self.minS + 0.5 then blocked = "top"
     elseif vertical < 0 and s >= self.length - 0.5 then blocked = "bottom" end
