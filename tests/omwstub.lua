@@ -148,6 +148,12 @@ package.loaded['openmw.core'] = {
 -- ---------------------------------------------------------------- types
 package.loaded['openmw.types'] = {
     Static = { objectIsInstance = function(o) return type(o) == 'table' and o.isStatic == true end },
+    NPC = {
+        objectIsInstance = function() return true end,
+        isWerewolf = function() return false end,
+        record = function() return { race = S.race or 'imperial' } end,
+        races = { record = function(id) return { id = id, isBeast = (id == 'argonian' or id == 'khajiit') } end },
+    },
     Actor = {
         STANCE = { Nothing = 0, Weapon = 1, Spell = 2 },
         getStance = function() return S.stance or 0 end,
@@ -289,6 +295,8 @@ package.loaded['openmw.interfaces'] = {
         playBlendedAnimation = function(g, o)
             S.pose = g
             S.poseMask = o and o.blendMask
+            S.poseSpeed = o and o.speed or 1
+            S.poseLegs = o and type(o.priority) == 'table' and o.priority[0] or (o and o.priority)
             S.poseLog[#S.poseLog + 1] = "play " .. tostring(g)
         end,
     },

@@ -68,4 +68,16 @@ check("speed capped by the actor's native speed (50/s, some spent steering)", (a
 a = actor(); a.yaw = math.pi
 r = climb:step(DT, { vertical = 1 }, a)
 check("facing behind: turns, no movement this frame", r.controls.movement == 0 and math.abs(r.controls.yawChange) > 3, r.controls.yawChange)
+-- forwardOnly: forward both ways, facing up to climb and down to descend
+local climb5 = Core.Climb.new{ path = path, length = 1000, speeds = { up = 100, down = 100 }, forwardOnly = true }
+a = actor(); a.position = { x = 0, y = 0, z = 0 }
+for _ = 1, 20 do r = climb5:step(DT, { vertical = -1 }, a); apply(a, r.controls, DT) end
+z0 = a.position.z
+local fwd = true
+for _ = 1, 60 do r = climb5:step(DT, { vertical = -1 }, a); if r.controls.movement < 0 then fwd = false end; apply(a, r.controls, DT) end
+check("forwardOnly descends facing down, moving forward", a.position.z < z0 - 80 and fwd and a.pitch > 1.2, ("%.0f, pitch %.2f"):format(a.position.z - z0, a.pitch))
+for _ = 1, 20 do r = climb5:step(DT, { vertical = 1 }, a); apply(a, r.controls, DT) end
+z0 = a.position.z; fwd = true
+for _ = 1, 60 do r = climb5:step(DT, { vertical = 1 }, a); if r.controls.movement < 0 then fwd = false end; apply(a, r.controls, DT) end
+check("...and climbs facing up, moving forward", a.position.z > z0 + 80 and fwd and a.pitch < -1.2, ("%.0f, pitch %.2f"):format(a.position.z - z0, a.pitch))
 print(("%d passed, %d failed"):format(pass, fail))
