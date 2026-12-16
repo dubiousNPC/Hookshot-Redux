@@ -80,6 +80,12 @@ local function teleportHandler(data)
         return
     end
 
+    -- A pulled item that has gone into an inventory stays valid for a frame
+    -- or two with count 0, and the ragdoll keeps sending positions for it.
+    if data.object.count == 0 then
+        return
+    end
+
     data.object:teleport(data.object.cell, data.newPos,
         data.rotation and { rotation = data.rotation } or nil)
 end

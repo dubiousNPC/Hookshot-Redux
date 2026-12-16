@@ -213,7 +213,10 @@ do
     }
     for _, k in ipairs(KEYS) do
         if bindings:get(k.id) == nil then
-            local old = bindings:get(k.old)
+            -- getCopy: get() returns a read-only view, which set() cannot
+            -- store ("Value is not serializable"), and the player script then
+            -- fails to start, taking the settings page with it.
+            local old = bindings:getCopy(k.old)
             if old and old.key == k.key then
                 bindings:set(k.id, old)
                 bindings:set(k.old, nil)
