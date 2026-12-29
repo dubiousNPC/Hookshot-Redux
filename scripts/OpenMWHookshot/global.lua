@@ -135,6 +135,44 @@ local function inventoryActionHandler(data)
     end
 end
 
+-- The dragged-in pose runs in a local script on the hooked actor, since only a
+-- local script can animate its actor. It is CUSTOM, attached here to the one
+-- actor being pulled and removed when the pose ends, rather than registered on
+-- every NPC and creature in the game.
+local ACTOR_ANIM_SCRIPT = 'scripts/OpenMWHookshot/actorAnim.lua'
+
+local function isActor(o)
+    return o and o:isValid() and (types.NPC.objectIsInstance(o) or types.Creature.objectIsInstance(o))
+end
+
+local function actorHookedHandler(data)
+    local actor = data and data.actor
+    if not isActor(actor) then return end
+    local payload = { duration = data.duration }
+    if actor:hasScript(ACTOR_ANIM_SCRIPT) then
+        actor:sendEvent('Dubious_HookShot_ActorHooked', payload)
+    else
+        -- First use is answered by the script's onInit, which gets the payload.
+        actor:addScript(ACTOR_ANIM_SCRIPT, payload)
+    end
+end
+
+local function actorReleasedHandler(data)
+    local actor = data and data.actor
+    if isActor(actor) and actor:hasScript(ACTOR_ANIM_SCRIPT) then
+        actor:sendEvent('Dubious_HookShot_ActorReleased')
+    end
+end
+
+-- Sent by actorAnim.lua once its pose is off (released, timed out, unloaded,
+-- or loaded from a save).
+local function actorAnimDoneHandler(data)
+    local actor = data and data.actor
+    if actor and actor:isValid() and actor:hasScript(ACTOR_ANIM_SCRIPT) then
+        actor:removeScript(ACTOR_ANIM_SCRIPT)
+    end
+end
+
 -- A dart in flight or planted at save time is stored with the save like any
 -- object; remove it on load, since the tether that owned it is not restored.
 local function onSave()
@@ -161,5 +199,8 @@ return {
         HookshotInventoryAction = inventoryActionHandler,
         HookshotDartUpdate = dartUpdateHandler,
         HookshotDartEnd = dartEndHandler,
+        Dubious_HookShot_ActorHooked = actorHookedHandler,
+        Dubious_HookShot_ActorReleased = actorReleasedHandler,
+        HookshotActorAnimDone = actorAnimDoneHandler,
     }
 }
