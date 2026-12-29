@@ -29,7 +29,6 @@ local Anim = require('scripts.OpenMWHookshot.playerAnim')
 local Owned = require('scripts.OpenMWHookshot.owned_effects')
 local ClimbCore = require('scripts.OpenMWHookshot.climb_core')
 local HangCamera = require('scripts.OpenMWHookshot.hang_camera')
-local ViewSplit = require('scripts.OpenMWHookshot.view_split')
 
 local isCarriableItem = U.isCarriableItem
 local isActor = U.isActor
@@ -560,34 +559,7 @@ local function holdsPlayer()
     -- Still falling from a release: FLOW stays down until the player lands,
     -- or its airborne ladder turns the drop into a knockdown.
     if Owned.owned(OWN_DESCENT, SLOW_FALL) > 0 then return true end
-    -- Falling after letting go of a hang on purpose: FLOW stays down until
-    -- the player has landed, so the drop does not end in its Stumble.
-    if state.releaseFall then return true end
     return state.ownedOverrides.movementControlsOverridden == true
-end
-
-local RELEASE_FALL_GROUNDED_TIME = 0.25   -- s on the ground or swimming before FLOW resumes
-local RELEASE_FALL_TIMEOUT = 10           -- s; a backstop
-
-local function updateReleaseFall(deltaSeconds)
-    local f = state.releaseFall
-    if not f then return end
-    f.elapsed = f.elapsed + deltaSeconds
-    if types.Actor.isOnGround(self) or types.Actor.isSwimming(self) then
-        f.groundedFor = f.groundedFor + deltaSeconds
-    else
-        f.groundedFor = 0
-    end
-    if f.groundedFor >= RELEASE_FALL_GROUNDED_TIME or f.elapsed >= RELEASE_FALL_TIMEOUT then
-        state.releaseFall = nil
-    end
-end
-
--- A hookshot action (drawing, a shot) while FLOW plays a Stumble ends the
--- Stumble at once (I.Flow.standDownFor, FLOW interface 7+).
-local function standFlowDownForAction()
-    local F = I.Flow
-    if F and F.standDownFor then F.standDownFor(FLOW_OWNER) end
 end
 
 -- Safe descent (design 6.3), for the releases the player did not choose: a
@@ -703,15 +675,6 @@ local function readyPendingStance()
     stance.pending = nil
 end
 
--- The body turned to where the view looks as a split ends, so the view does
--- not jump when the camera follows the body again.
-local function endViewSplit()
-    local look, yawOff = ViewSplit.finish()
-    if look == nil then return end
-    self.controls.yawChange = yawOff
-    self.controls.pitchChange = look - self.rotation:getPitch()
-end
-
 -- ==============================================
 -- RAPPEL (native traversal, design 6.4)
 -- ==============================================
@@ -776,30 +739,18 @@ local function beginRappel()
     -- Levitate only has to make the player fly, so it stays at the suite's 1.
     -- rootMotion false is the walk-driven rappel (legs below Movement, the
     -- Levitate raised for the speed), kept for clips without root motion.
-    -- 2026-12-28: Levitate is raised for the Rappel Climb Speed too, so with
-    -- "player movement ignores animation" on (FLOW's recommended setting,
-    -- where the root motion moves nothing) the flying speed is the setting's;
-    -- with it off the loops' root motion gives the same speed. Either way the
-    -- climb's controls are scaled to that native speed (ClimbCore).
     state.hanging.rootMotion = true
     state.hanging.loopSpeed = speed / Anim.HANG_LOOP_ROOT_SPEED
-    Owned.acquire(OWN_HANG, LEVITATE, rappelLevitation(speed))
+    Owned.acquire(OWN_HANG, LEVITATE,
+        state.hanging.rootMotion and RAPPEL_LEVITATION_MAGNITUDE or rappelLevitation(speed))
     leaveRopeAsked, leaveRopePressed = false, false
-    -- The camera stays the player's (first or third person, mouse look free):
-    -- the body's ±90 degree climb pitch and its turn under the anchor are
-    -- taken back out of the view (view_split). The Static orbit is gone.
-    if not ViewSplit.active() then ViewSplit.begin(camera.getPitch(), 0) end
+    HangCamera.begin()
 end
 
 -- Every way out of HANGING passes here (setMode): the climb goes, and the
 -- actor turns to where the view looked before the camera mode comes back.
 local function endRappel()
     state.hanging.climb = nil
-    if ViewSplit.active() then
-        endViewSplit()
-        self.controls.movement = 0
-        self.controls.sideMovement = 0
-    end
     if HangCamera.isActive() then
         local turn = HangCamera.release(self.rotation:getYaw(), self.rotation:getPitch())
         if turn then
@@ -828,7 +779,7 @@ local function setMode(newMode)
     local oldMode = state.mode
     state.mode = newMode
     if oldMode == HookshotState.HANGING then endRappel() end
-    if ENDS_DESCENT[newMode] then endDescent(); state.releaseFall = nil end
+    if ENDS_DESCENT[newMode] then endDescent() end
     syncFlowYield()
     Anim.onStateChange(newMode, oldMode, state)
 
@@ -1429,7 +1380,6 @@ local function updateHangingState(deltaSeconds)
                 self.controls.pitchChange = frame.pitchChange
                 self.controls.movement = frame.movement
                 self.controls.sideMovement = frame.sideMovement
-                ViewSplit.yawFollow(frame.yawChange)
             end
             Anim.updateHanging(state.hanging)
             return
@@ -1449,7 +1399,6 @@ local function updateHangingState(deltaSeconds)
     local c = step.controls
     self.controls.yawChange = c.yawChange
     self.controls.pitchChange = c.pitchChange
-    ViewSplit.yawFollow(c.yawChange)
     self.controls.movement = c.movement
     self.controls.sideMovement = c.sideMovement
     self.controls.jump = false
@@ -1477,11 +1426,7 @@ releaseFromHang = function()
 
     -- Letting go on purpose is an ordinary fall with the player in control,
     -- as in Rope Arrow (its D5): straight to IDLE, no LANDING lock, no safe
-    -- descent. FLOW stays yielded until the player lands (2026-12-28: its
-    -- Stumble stands down for hookshot actions, and the drop is one).
-    if not (types.Actor.isOnGround(self) or types.Actor.isSwimming(self)) then
-        state.releaseFall = { elapsed = 0, groundedFor = 0 }
-    end
+    -- descent, and FLOW free at once.
     setMode(HookshotState.IDLE)
 
     state.hanging.position = nil
@@ -1746,6 +1691,7 @@ local function onUpdate(deltaSeconds)
     end
 
     local isPaused = state.mode == HookshotState.ITEM_MENU
+    if not isPaused then updateNativePull(deltaSeconds) end
     local events = Physics.update(deltaSeconds, isPaused)
     for _, event in ipairs(events) do
         handleSequenceCompletion(event)
@@ -1755,8 +1701,8 @@ local function onUpdate(deltaSeconds)
     updateTetherState(deltaSeconds)
     updateSwingState(deltaSeconds)
     updateLandingState(deltaSeconds)
+    updateHangingState(deltaSeconds)
     updateDescent(deltaSeconds)
-    updateReleaseFall(deltaSeconds)
     HangCamera.update(deltaSeconds)
     if state.mode ~= HookshotState.IDLE then holdStance() end
     readyPendingStance()
@@ -1766,19 +1712,6 @@ local function onUpdate(deltaSeconds)
     -- through setMode (a rope phase ending, an override released).
     syncFlowYield()
     Anim.tick()
-end
-
--- The pull and the rappel steer in onFrame, as FLOW's climbing states do: the
--- engine's frame is input, onFrame, mechanics and physics, the camera, then
--- onUpdate, so controls written here move the player this frame and the view
--- split's camera extras are the last word for this frame's view. The mouse is
--- read into the look first (ViewSplit.read), the view shown last.
-local function onFrame(deltaSeconds)
-    if deltaSeconds <= 0 or state.mode == HookshotState.ITEM_MENU then return end
-    ViewSplit.read()
-    updateNativePull(deltaSeconds)
-    updateHangingState(deltaSeconds)
-    ViewSplit.show(self.rotation:getPitch() + (self.controls.pitchChange or 0))
 end
 
 local function onSave()
@@ -1831,7 +1764,6 @@ local function onLoad(savedData)
         Owned.acquire(OWN_DESCENT, SLOW_FALL, SAFE_DESCENT_SLOW_FALL)
     end
     state.descent.elapsed, state.descent.groundedFor = 0, 0
-    state.releaseFall = nil
     clearTetherState()
     -- A save made hanging: the camera was the hang's Static orbit.
     if HangCamera.isActive() then
@@ -1912,17 +1844,10 @@ end
 -- (Levitate on, facing and pitched at the target, forward movement), so the
 -- engine moves it, collision and interpolation included, instead of a
 -- teleport each frame. PULL_DRIVE picks where the speed comes from:
---   "levitate": the engine's flying speed, Levitate raised for Pull Speed,
---               and hookgo FULL BODY (2026-12-28). With "player movement
---               ignores animation" on (FLOW's recommended setting) the clip
---               is only the pose and plays at 1. With it off, a full-body
---               clip's root motion moves the player instead, so the first
---               0.15 s are watched (pullLatch, once a session): moving at
---               about hookgo's root speed -> the clip is played at Pull
---               Speed / its root speed ("root"); not moving (a clip with no
---               Bip01 travel, e.g. kna) -> hookgo goes back to the upper
---               body, the legs below Movement ("upper").
---   "root":     hookgo's root motion alone, full body, Levitate 1.
+--   "levitate": the engine's flying speed, Levitate raised for Pull Speed;
+--               hookgo on the upper body, the legs below Movement.
+--   "root":     hookgo's Bip01 root motion (300/s at speed 1), full body,
+--               looping at Pull Speed / 300; Levitate 1.
 --   "teleport": the old ragdoll sequence.
 local OWN_PULL = 'pull'
 local NATIVE_PULL_ARRIVAL = 50
@@ -1931,23 +1856,7 @@ local NATIVE_PULL_TIMEOUT = 2
 local NATIVE_PULL_STUCK_WINDOW = 0.15   -- s
 local NATIVE_PULL_STUCK_DIST = 8        -- less progress than this over a window: blocked
 local NATIVE_PULL_START_GRACE = 0.2     -- s before stuck counts (the pitch turn)
--- hookgo's Bip01 travel, measured from the KFs (2026-12-28): 229.6 units per
--- 0.666 s loop in xbase_anim and _female, linear (345 u/s at speed 1). The kna
--- clip carries it on the Pelvis, which the engine does not read.
-local HOOKGO_ROOT_SPEED = 345
-local PULL_WATCH_FROM, PULL_WATCH_AT = 0.05, 0.15   -- s: the window pullLatch reads
--- nil until a pull has shown how the engine takes a full-body clip; then
--- "levitate" (the clip is the pose), "root" (its root motion moves the player)
--- or "upper" (it stops the player: hookgo on the upper body). Per session.
-local pullLatch = nil
-
-local function playPull(speed)
-    if pullLatch == "upper" then
-        Anim.playPullUpper()
-    else
-        Anim.playPullRoot(pullLatch == "root" and speed / HOOKGO_ROOT_SPEED or 1)
-    end
-end
+local HOOKGO_ROOT_SPEED = 300
 
 startNativePull = function(landingData, handoffDistance)
     local speed = settings.pullSpeed()
@@ -1963,17 +1872,14 @@ startNativePull = function(landingData, handoffDistance)
         Anim.playPullRoot(speed / HOOKGO_ROOT_SPEED)
     else
         Owned.acquire(OWN_PULL, LEVITATE, rappelLevitation(speed, 2000))
-        playPull(speed)
+        Anim.playPullUpper()
     end
     setMovementControlsOverridden(true)
-    -- The body turns and pitches to the target; the view stays the player's.
-    if not ViewSplit.active() then ViewSplit.begin(camera.getPitch(), 0) end
 end
 
 local finishNativePull = function(handoffVector)
     local np = state.nativePull
     state.nativePull = nil
-    endViewSplit()
     Owned.release(OWN_PULL, LEVITATE)
     self.controls.movement, self.controls.sideMovement = 0, 0
     setMovementControlsOverridden(false)
@@ -1986,7 +1892,6 @@ end
 stopNativePull = function()
     if not state.nativePull then return end
     state.nativePull = nil
-    endViewSplit()
     Owned.release(OWN_PULL, LEVITATE)
     self.controls.movement, self.controls.sideMovement = 0, 0
     setMovementControlsOverridden(false)
@@ -1997,25 +1902,6 @@ updateNativePull = function(dt)
     if not np then return end
     np.t = np.t + dt
     local pos = self.position
-    if PULL_DRIVE == "levitate" and pullLatch == nil then
-        if np.t >= PULL_WATCH_FROM and not np.watchPos then
-            np.watchPos, np.watchT = pos, np.t
-        elseif np.watchPos and np.t >= PULL_WATCH_AT then
-            local v = (pos - np.watchPos):length() / math.max(np.t - np.watchT, 1e-3)
-            if v >= 0.6 * np.speed then
-                pullLatch = "levitate"
-            elseif v >= 0.5 * HOOKGO_ROOT_SPEED then
-                pullLatch = "root"
-            else
-                pullLatch = "upper"
-            end
-            debugPrint(string.format("Pull: %.0f u/s of %.0f, full-body hookgo -> %s", v, np.speed, pullLatch))
-            if pullLatch ~= "levitate" then
-                playPull(np.speed)
-                np.windowT, np.windowPos = 0, pos   -- the stuck window starts over
-            end
-        end
-    end
     local toTarget = np.target - pos
     local dist = toTarget:length()
     local speed = np.speed
@@ -2023,10 +1909,7 @@ updateNativePull = function(dt)
         speed = math.max(speed * math.max(0.25, dist / NATIVE_PULL_DECEL), math.min(300, np.speed))
     end
     local exitRadius = math.max(NATIVE_PULL_ARRIVAL, np.handoff)
-    -- (this frame's step at most 1/30 s: a hitch's long frame ended pulls up to
-    -- 200 short, then refused as a blocked hang, 2026-12-28)
-    if dist < math.max(exitRadius, speed * math.min(dt, 1 / 30) * 1.1) then
-        debugPrint(string.format("Native pull arrived: %.0f from the target (dt %.3f)", dist, dt))
+    if dist < math.max(exitRadius, speed * dt * 1.1) then
         finishNativePull(np.handoff > 0 and toTarget or nil)
         return
     end
@@ -2041,7 +1924,6 @@ updateNativePull = function(dt)
         end
     end
     if np.t >= NATIVE_PULL_TIMEOUT then
-        debugPrint("Native pull timed out", dist, "short")
         finishNativePull(nil)
         return
     end
@@ -2064,7 +1946,6 @@ updateNativePull = function(dt)
         self.controls.pitchChange = frame.pitchChange
         self.controls.movement = frame.movement
         self.controls.sideMovement = frame.sideMovement
-        ViewSplit.yawFollow(frame.yawChange)
     end
 end
 
@@ -2210,7 +2091,6 @@ end
 -- ==============================================
 local function drawHookshot()
     debugPrint("=== drawHookshot called ===")
-    standFlowDownForAction()
     ambient.playSoundFile(settings.sounds.toggle)
     ambient.playSoundFile(settings.sounds.set)
 
@@ -2268,7 +2148,6 @@ end
 
 local function fireHookshot()
     debugPrint("=== fireHookshot called ===")
-    standFlowDownForAction()
 
     local heldBy = heldByAnother()
     if heldBy then
@@ -2463,7 +2342,6 @@ return {
     engineHandlers = {
         onActive = onActive,
         onUpdate = onUpdate,
-        onFrame = onFrame,
         onLoad = onLoad,
         onSave = onSave,
     },

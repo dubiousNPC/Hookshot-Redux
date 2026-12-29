@@ -26,9 +26,7 @@ local FIRING_GROUPS = {
 
 -- The hang loops repeat for as long as the state lasts. Everything else plays
 -- once and holds its last frame (loops = 0).
--- hookgo loops too (2026-12-28): the pull plays it full body for as long as
--- the pull lasts, and a long pull outlasts one 0.666 s loop.
-local LOOPING = { hookhang = true, hookhangup = true, hookhangdwn = true, hookgo = true }
+local LOOPING = { hookhang = true, hookhangup = true, hookhangdwn = true }
 
 local SPEED = {
     hookaim     = 0.8,  -- 0.833s held aim loop
@@ -152,16 +150,6 @@ local function playPose(group, priority, blendMask, speed)
         and currentSpeed == speed and anim.isPlaying(self, group) then return end
 
     local outgoing = currentGroup
-    -- The same group again with another mask, priority or speed (the shot's
-    -- upper-body hookgo becoming the pull's full body; the pull's rate once
-    -- pullLatch has seen root motion move the player): replayed over itself,
-    -- the engine keeps the old state (the legs stayed on the walk, found
-    -- 2026-12-27; the rate stayed 1, 2026-12-28). Cancel it first.
-    if outgoing == group and (currentBlendMask ~= blendMask or currentPriority ~= priority
-        or currentSpeed ~= speed) then
-        releaseGroup(group)
-        outgoing = nil
-    end
     currentGroup = group
     currentPriority = priority
     currentBlendMask = blendMask
