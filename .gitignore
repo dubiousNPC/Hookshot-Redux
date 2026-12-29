@@ -1,8 +1,0 @@
-# Editor and OS clutter. Everything the mod ships is tracked.
-.vscode/
-.idea/
-*.swp
-*~
-.DS_Store
-Thumbs.db
-desktop.ini
