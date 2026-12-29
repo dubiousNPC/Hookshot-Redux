@@ -16,6 +16,7 @@ local function section(name)
     local sec
     sec = {
         get = function(_, k) return t[k] end,
+        getCopy = function(_, k) return t[k] end,
         set = function(_, k, v)
             t[k] = v
             for _, fn in ipairs(subs) do fn(name, k) end

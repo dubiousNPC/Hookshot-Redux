@@ -257,10 +257,40 @@ local sections = {}
 local function section(name)
     if sections[name] then return sections[name] end
     local t, subs = {}, {}
+    -- As in OpenMW (components/lua/storage.cpp, serialization.cpp): get()
+    -- returns tables as read-only views, getCopy() as plain copies, and set()
+    -- accepts only plain data; a read-only view raises "Value is not
+    -- serializable." (the error that kept Hookshot's player script, and its
+    -- settings page, from starting on 2026-12-16).
+    local READONLY = setmetatable({}, { __mode = 'k' })
+    local function copy(v)
+        if type(v) ~= 'table' then return v end
+        local c = {}
+        for kk, vv in pairs(READONLY[v] or v) do c[kk] = copy(vv) end
+        return c
+    end
+    local function view(v)
+        if type(v) ~= 'table' then return v end
+        local p = setmetatable({}, {
+            __index = function(_, kk) return view(v[kk]) end,
+            __newindex = function() error('attempt to modify a read-only storage value', 2) end,
+            __pairs = function() return next, v, nil end,
+        })
+        READONLY[p] = v
+        return p
+    end
+    local function plain(v)
+        if type(v) ~= 'table' then return true end
+        if READONLY[v] or getmetatable(v) ~= nil then return false end
+        for kk, vv in pairs(v) do if not plain(kk) or not plain(vv) then return false end end
+        return true
+    end
     local sec = {
-        get = function(_, k) return t[k] end,
+        get = function(_, k) return view(t[k]) end,
+        getCopy = function(_, k) return copy(t[k]) end,
         set = function(_, k, v)
-            t[k] = v
+            if not plain(v) then error('Value is not serializable.', 2) end
+            t[k] = copy(v)
             for _, fn in ipairs(subs) do fn(name, k) end
         end,
         asTable = function() local c = {} for k, v in pairs(t) do c[k] = v end return c end,
