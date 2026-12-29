@@ -366,7 +366,7 @@ local function endActiveRope()
     -- rather than on actorAnim's timer (measured: the pull takes ~0.6 s).
     local hooked = state.rope.target
     if state.rope.phase == ROPE_PHASE_TARGET_PULL and isActor(hooked) and hooked:isValid() then
-        hooked:sendEvent(RELEASED_ACTOR_EVENT)
+        core.sendGlobalEvent(RELEASED_ACTOR_EVENT, { actor = hooked })
     end
     if state.rope.active then
         local endRope = ropeInterfaceMethod("endRope")
@@ -2023,7 +2023,8 @@ attachTravelingHook = function(anchor)
         rope.phase = ROPE_PHASE_TARGET_PULL
         debugPrint("Hook attached - pulling target to player")
         if isActor(rope.target) then
-            rope.target:sendEvent(HOOKED_ACTOR_EVENT, { duration = ACTOR_FALL_DURATION })
+            -- The pose script is attached by the global script to this actor only.
+            core.sendGlobalEvent(HOOKED_ACTOR_EVENT, { actor = rope.target, duration = ACTOR_FALL_DURATION })
         end
         if not pullHookedObject(rope.target, rope.approachDir) then
             abortActiveHook("target_pull_failed")
